@@ -715,6 +715,22 @@ def _register_check_followup(fields: dict, source: str):
     except Exception:
         log.exception("Register-check Telegram alert failed")
 
+READBACK_HOLD = os.environ.get("READBACK_HOLD", "1") != "0"
+# The read-back still asks for the go-ahead: "Shall I book you in?", "Should I go ahead and book it?",
+# "Would you like me to book you in for Friday?" - a question, so nothing is booked yet.
+_READBACK_ASK_RE = re.compile(
+    r"\b(?:shall|should|can|may)\s+I\s+(?:go\s+ahead\s+and\s+)?book\s+(?:you|it|that|the\s+car|him|her|them)\b"
+    r"(?:\d\.\d|[^.!?\n]){0,80}\?"
+    r"|\bwould\s+you\s+like\s+me\s+to\s+(?:go\s+ahead\s+and\s+)?book\b(?:\d\.\d|[^.!?\n]){0,80}\?",
+    re.IGNORECASE)
+# ...but a reply that already says it is booked is a confirmation, whatever it asks after it
+_READBACK_DONE_RE = re.compile(r"\byou(?:'|\u2019)?re\s+(?:all\s+)?(?:booked|set)\b|\bI(?:'|\u2019)?ve\s+booked\b|\bbooked\s+you\s+in\b"
+                               r"|\ball\s+sorted\b|\bthat(?:'|\u2019)?s\s+(?:you\s+in|booked)\b|\bsee\s+you\s+(?:on|then)\b"
+                               r"|\bbooking\s+is\s+confirmed\b", re.IGNORECASE)
+# Review 22 Nov: only the read-back itself is held - a confirmation that asks something else never loses its booking
+_READBACK_SHAPE_RE = re.compile(r"\bjust\s+to\s+confirm\b|\bdrop-?off\b", re.IGNORECASE)
+
+
 def process_booking(answer: str):
     """Pull the hidden booking marker out of Claude's reply.
 
@@ -13225,6 +13241,16 @@ def _finish_reply(user: str, answer: str) -> str:
     answer = no_invented_ready(user, answer)     # [thu29 item 6]
     answer, booking = process_booking(answer)
     is_owner = bool(OWNER_WHATSAPP) and user == OWNER_WHATSAPP
+    # [22 Nov 2026] The marker came WITH the read-back question (Avensis 09KE3355, 17 Nov: "Just to confirm: ...
+    # drop-off Friday 27 November ... Shall I book you in?" + <<<BOOKING>>> -> row 753 at 15:23, the customer never
+    # said yes to it and went elsewhere). A reply still asking to book is not a booking: the question goes out, the
+    # marker is dropped, and their yes on the next turn books it as usual.
+    if (booking and not is_owner and READBACK_HOLD and _READBACK_ASK_RE.search(answer or "")
+            and _READBACK_SHAPE_RE.search(answer or "") and not _READBACK_DONE_RE.search(answer or "")
+            and not booking_already_in_diary(booking)):
+        log.warning("Booking marker for %s came with the read-back question - not saved until they say yes (%s)",
+                    user, booking.get("date"))
+        booking = None
     # OFFER-THEN-RETRACT guard (2026-09-02, the #1 customer-facing defect that day:
     # 8+ chats). The model writes "Just to confirm: <car> (<reg>), <job>, drop-off
     # Friday 04 September ... Shall I book you in?" for a day the capacity gate
