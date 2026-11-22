@@ -818,6 +818,9 @@ repeat it exactly as they said it (e.g. "€567.50 total, including VAT").
 
 Availability / capacity (important — how to talk about slots):
 - We have a LIMITED number of slots each day.
+  FRIDAY (owner 22 Nov 2026): general services and NCT repairs (NCT fail / retest work, a pre-NCT
+  check) ONLY - no diagnostics, no hard jobs, no brakes, AC or other repairs on a Friday; offer
+  those the nearest Monday to Thursday that has a place.
   Monday–Friday: up to 10 jobs a day, and 4 of them are always kept for GENERAL
   SERVICES. Every other job — NCT-fail repairs, a pre-NCT check on its own,
   diagnostics, brakes, AC, small jobs — shares the other 6; the availability list

@@ -5406,6 +5406,18 @@ def service_places_full(date_str: str, need: str, cap: int) -> bool:
     return _other_count(date_str) >= max(0, cap - SERVICE_SPACES_PER_DAY)
 
 
+# Owner 22 Nov 2026: "no friday hard jobs. only general service or nct repair." A Friday takes a general service
+# (a small symptom looked at during it is fine) or NCT work (an NCT fail / retest repair, pre-NCT) - nothing else.
+FRIDAY_SERVICE_NCT_ONLY = os.environ.get("FRIDAY_SERVICE_NCT_ONLY", "1") != "0"
+
+
+def friday_job_ok(need: str) -> bool:
+    n = need or ""
+    if _SATURDAY_NCT_RE.search(n):
+        return True
+    return counts_as_service(n) and (not is_hard_job(n) or service_quick_look(n))
+
+
 def day_full_reason(date_str: str, need: str = "") -> str:
     """'' = bookable; 'capacity' = day genuinely full; 'hard' = this KIND of job
     cannot go on this day: its hard-job quota is used, or it is not a general
@@ -5432,6 +5444,8 @@ def day_full_reason(date_str: str, need: str = "") -> str:
     # Saturday is general services only - a long stay too: it still takes one of
     # the four places, and it is not a service.
     if need and d.weekday() == 5 and not saturday_service_only(need):
+        return "hard"
+    if need and d.weekday() == 4 and FRIDAY_SERVICE_NCT_ONLY and not friday_job_ok(need):
         return "hard"
     if d.weekday() == 5:
         # A service it is, so the weekday hard-job quota has nothing to say: on the
@@ -5918,6 +5932,10 @@ def availability_block() -> str:
         elif d.weekday() == 5:
             lines.append(f"{d.strftime('%a %d %b')}: {left} slot(s) — GENERAL "
                          "SERVICES ONLY (Saturday)")
+        elif d.weekday() == 4 and FRIDAY_SERVICE_NCT_ONLY:
+            lines.append(f"{d.strftime('%a %d %b')}: {left} slot(s) — GENERAL SERVICES & NCT REPAIRS ONLY "
+                         "(Friday: no diagnostics, no hard jobs, no other repairs - offer those the nearest "
+                         "other weekday)")
         elif services_only_window(d):
             lines.append(f"{d.strftime('%a %d %b')}: {left} slot(s) — GENERAL SERVICES ONLY "
                          f"(any other job: from {first_bookable_day(all_jobs_open_from()):%a %d %b})")
@@ -8188,6 +8206,8 @@ def assist_booking_flags(fields: dict, d) -> list:
                        "(the diary is full until then).")
         if d.weekday() == 5 and not saturday_service_only(need):
             out.append("⚠️ A Saturday - Saturdays are for general services only, and this job isn't one.")
+        elif d.weekday() == 4 and FRIDAY_SERVICE_NCT_ONLY and need and not friday_job_ok(need):
+            out.append("⚠️ A Friday - Fridays are for general services and NCT repairs only, and this job isn't one.")
         elif services_only_window(d) and need and not saturday_service_only(need):
             out.append(f"⚠️ Before {all_jobs_open_from():%a %d %b} only general services are booked, and this job "
                        "isn't one.")
@@ -20275,6 +20295,8 @@ def owner_booking_gate(f: dict) -> str:
     if full == "hard":
         _d = date.fromisoformat(iso)
         rule = ("Saturdays are general services only." if _d.weekday() == 5
+                else "Fridays are general services and NCT repairs only." if (
+                    _d.weekday() == 4 and FRIDAY_SERVICE_NCT_ONLY and not friday_job_ok(need))
                 else (f"{_owner_day(iso, '%A %d %b')} has no place left for a job that is not a "
                       f"service ({SERVICE_SPACES_PER_DAY} are kept for services)."
                       if service_places_full(iso, need, day_capacity(_d))
@@ -26255,6 +26277,9 @@ def _voice_availability() -> str:
             left, max(0, cap - max(0, SERVICE_SPACES_PER_DAY) - other.get(iso, 0)))
         hard_left = 0 if (_svc_only or left < HARD_NEEDS_FREE_SLOTS) else min(
             other_left, max(0, HARD_JOBS_PER_DAY - hard.get(iso, 0)))
+        _fri = d.weekday() == 4 and FRIDAY_SERVICE_NCT_ONLY     # owner 22 Nov: services + NCT repairs only
+        if _fri:
+            hard_left = 0
         _entry = {"date": iso, "day": d.strftime("%A"),
                   # (kept as it was: the Retell dashboard prompt may read it for a service)
                   # (Saturday only: the dashboard prompt may read it for a service - review 19 Oct)
@@ -26263,6 +26288,8 @@ def _voice_availability() -> str:
                   "slots_for_other_jobs": other_left,
                   "slots_for_diagnostics": hard_left,
                   "saturday_services_only": d.weekday() == 5}
+        if _fri:
+            _entry["friday_services_and_nct_repairs_only"] = True
         if services_only_window(d):
             _entry["services_only"] = True
         out.append(_entry)
@@ -26382,6 +26409,10 @@ async def retell_function(request: Request):
                     "that day. Never say we are closed and never say 'hard job'"}
         if r == "hard" and d.weekday() == 5:
             return {"booked": False, "reason": "Saturdays take general services only - no repairs, NCT work, checks or diagnostics. Offer the nearest weekday from check_availability"}
+        if r == "hard" and d.weekday() == 4 and FRIDAY_SERVICE_NCT_ONLY and not friday_job_ok(need):
+            return {"booked": False, "reason": "Fridays take general services and NCT repairs only - no diagnostics, "
+                    "repairs or other jobs. Offer the nearest Monday to Thursday from check_availability. Never say "
+                    "'hard job'"}
         if r == "hard":
             return {"booked": False, "reason": "that day is fully booked for that kind of work (Saturdays are services only) — pick another date from check_availability. Never say 'hard job' to the caller"}
         if r:
