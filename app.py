@@ -16159,6 +16159,9 @@ def _make_followup(user: str) -> str:
     return plain_job_words(fix_weekday_mentions(after_hours_wording(strip_phone_readback(text))), user)
 
 ALERT_CHASE_HOURS = float(os.environ.get("ALERT_CHASE_HOURS", "3"))
+# Owner 22 Nov 2026: "do not repeat" - the customer gets no automatic "sorry for the wait, passed to the team
+# again"; the staff ladder (reposts, owner pings, the waiting lists) is unchanged. CHASE_CUSTOMER=1 = as before.
+CHASE_CUSTOMER = os.environ.get("CHASE_CUSTOMER", "0") == "1"
 
 CHASE_SYSTEM = (
     "You are the NCTPass car garage's WhatsApp assistant. A customer asked something "
@@ -17178,6 +17181,11 @@ def chase_unresolved_alerts() -> None:
                                          "with nobody answering, so it did NOT send another "
                                          "'sorry for the wait' — please reply to them yourself.")
                 log.info("Chase for %s suppressed - %d unanswered promises", user, promised)
+                continue
+            if not CHASE_CUSTOMER:
+                _chase_note(user, hours, "No 'sorry for the wait' was sent to the customer (owner's rule) - "
+                                         "please reply to them yourself.")
+                log.info("Chase for %s - customer message off (CHASE_CUSTOMER=0)", user)
                 continue
             # The chase is a customer-facing message like any other, and it was
             # the one place that skipped this: at 22:40, with the workshop shut
