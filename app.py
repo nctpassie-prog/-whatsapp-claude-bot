@@ -10384,6 +10384,7 @@ def colleague_asked_first(user: str, window_h: float = 24) -> bool:
         return False
 
 # ---------------------------------------------------------------- Claude
+_WORD_RE_WELCOME = re.compile(r"\w+", re.UNICODE)
 WELCOME_HINT = (
     "\n\nThis is the customer's FIRST message to us here.\n"
     "IF their message is just a greeting or vague (\"hi\", \"hello\", \"are you open?\"), "
@@ -13755,7 +13756,9 @@ def ask_claude(user: str, text: str, transcript_note: str = "") -> str:
         dynamic += OWNER_HINT
     else:
         dynamic += contact_hint(user) + customer_context(user) + team_status_note(user)
-        if len(messages) <= 1:  # first message we've ever seen from this customer
+        if len(messages) <= 1 and len(_WORD_RE_WELCOME.findall(text or "")) <= 4:
+            # first message, and only a greeting or a few words (22 Nov 2026: Gemini answered "my xenon bulb
+            # is flickering on a 2012 passat" with the welcome line and nothing else)
             dynamic += WELCOME_HINT
     return _finish_reply(user, _call_claude_visible(
         messages, (load_system_prompt(), dynamic), user))
