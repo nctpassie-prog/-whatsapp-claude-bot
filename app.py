@@ -10571,7 +10571,7 @@ def _gemini_parts(content) -> list:
         btype = block.get("type")
         if btype == "text" and (block.get("text") or "").strip():
             parts.append({"text": block["text"]})
-        elif btype in ("image", "document"):
+        elif btype in ("image", "document", "video"):
             src = block.get("source") or {}
             if src.get("type") == "base64" and src.get("data"):
                 parts.append({"inline_data": {
@@ -26015,6 +26015,86 @@ REAL_ATTACHMENTS = {"document", "video", "audio", "voice"}
 STICKER_QUIET_SECONDS = float(os.environ.get("STICKER_QUIET_SECONDS", "600"))
 _sticker_seen: dict = {}
 
+# Owner 22 Nov 2026: "can we fix this" - videos. Gemini watches a short video (picture and sound); Claude cannot,
+# so only a customer Gemini answers gets this, and every failure goes the old way (a thank-you + the 📎 alert).
+VIDEO_WATCH = os.environ.get("VIDEO_WATCH", "1") != "0"
+VIDEO_MAX_BYTES = int(os.environ.get("VIDEO_MAX_MB", "12")) * 1024 * 1024
+
+
+def ask_gemini_video(user: str, b64: str, mime: str, caption: str) -> str:
+    note = (caption or "").strip()
+    history = get_history(user)
+    dynamic = availability_block() + contact_hint(user) + customer_context(user) + team_status_note(user)
+    if not history:
+        dynamic += WELCOME_HINT
+    prompt_text = (
+        (f"The customer wrote with it: \"{note}\". " if note else "") +
+        "The customer sent this video - most likely a fault on their car (a noise, smoke, a warning light, a "
+        "leak, a light that flickers) or damage. Watch it and LISTEN to it. Reply with ONE short message: say in "
+        "plain words what you can see or hear, and what they'd like done if that is unclear. NEVER give a firm "
+        "diagnosis or a price from a video - say it needs a proper look and help them book that in. Tell them "
+        "the team will look at the video too - never say when and never name anyone. Never mention files, "
+        "formats or that you watched a video. If you can't make anything out, say so warmly and ask what it shows.")
+    content = [{"type": "video", "source": {"type": "base64", "media_type": mime, "data": b64}},
+               {"type": "text", "text": prompt_text}]
+    raw = repair_markers(_call_gemini(history + [{"role": "user", "content": content}],
+                                      (load_system_prompt(), dynamic)) or "")
+    if not visible_text(raw).strip():
+        raise ValueError("no words for the customer")      # -> the old path: one reply, one alert
+    save_message(user, "user", ("[Customer sent a video] " + note).strip())
+    _ATTACHMENT_ALERT_FOLLOWS.add(user)      # the 🎥 alert below follows - the reply's promise must not alert too
+    try:
+        return _finish_reply(user, raw)
+    finally:
+        _ATTACHMENT_ALERT_FOLLOWS.discard(user)
+
+
+def handle_video_message(sender: str, media_id: str, caption: str, arrived_on: str = "") -> None:
+    if arrived_on:
+        _ctx_phone_id.set(arrived_on)
+    t0 = time.time()
+    owner = bool(OWNER_WHATSAPP) and sender == OWNER_WHATSAPP
+    if (not (GEMINI_API_KEY and _use_gemini(sender)) or is_blocked(sender) or is_paused(sender)
+            or (not owner and (not bot_enabled() or human_handling(sender)))):
+        return handle_unreadable_message(sender, "video", arrived_on)
+    try:
+        data, mime = get_media_bytes(media_id)
+    except Exception:
+        log.exception("Video download failed for %s", sender)
+        return handle_unreadable_message(sender, "video", arrived_on)
+    if not data or len(data) > VIDEO_MAX_BYTES or not (mime or "").startswith("video/"):
+        log.info("Video from %s not watched (%s, %d bytes)", sender, mime, len(data or b""))
+        return handle_unreadable_message(sender, "video", arrived_on)
+    if not owner:
+        try:
+            record_customer(sender)
+        except Exception:
+            log.exception("Failed to record customer %s", sender)
+    try:
+        answer = ask_gemini_video(sender, base64.b64encode(data).decode(), mime, caption)
+    except Exception:
+        log.exception("Gemini could not watch the video from %s - old path", sender)
+        return handle_unreadable_message(sender, "video", arrived_on)
+    if not owner and hold_reply_for_colleague(sender, answer, t0):
+        return      # a colleague answered while it was watching
+    send_whatsapp(sender, answer)
+    if owner or human_handling(sender):
+        return
+    try:
+        with closing(db()) as conn:
+            a = conn.execute("SELECT ts FROM alerts WHERE wa_user = ?", (sender,)).fetchone()
+        if a and a[0] and a[0] >= t0:
+            return      # the reply itself already raised an alert (a handover) - one post is enough
+    except Exception:
+        log.exception("Video alert check failed for %s", sender)
+    try:
+        alert_owner(sender, "🎥 Customer sent a video - the bot watched it",
+                    f"The bot replied: \"{(answer or '')[:220]}\". Open WhatsApp to watch it if a mechanic "
+                    "should judge it.", kind="attachment")
+    except Exception:
+        log.exception("Video alert failed for %s", sender)
+
+
 def handle_unreadable_message(sender: str, what: str, arrived_on: str = "") -> None:
     """A customer sent something the bot can't open.
 
@@ -27001,6 +27081,14 @@ async def receive(request: Request, background: BackgroundTasks):
                     if sender and media_id:
                         background.add_task(_serialized, sender, handle_image_message,
                                             sender, media_id, caption, arrived_on)
+                elif mtype == "video" and VIDEO_WATCH:
+                    vid = msg.get("video", {}) or {}
+                    if sender and vid.get("id"):
+                        background.add_task(_serialized, sender, handle_video_message,
+                                            sender, vid.get("id", ""), vid.get("caption", ""), arrived_on)
+                    elif sender:
+                        background.add_task(_serialized, sender, handle_unreadable_message,
+                                            sender, "video", arrived_on)
                 elif mtype == "document":
                     doc = msg.get("document", {}) or {}
                     media_id = doc.get("id", "")
