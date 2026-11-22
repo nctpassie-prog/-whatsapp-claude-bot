@@ -5597,6 +5597,50 @@ HARD_FULL_MSG = {
           "Vă convine?",
 }
 
+# [22 Nov 2026] They already hold a booking and asked for sooner (Abubakr 11D55579 held Wed 2 Dec, was told
+# "nearest free day is Thursday 03 December" - a day AFTER his own): their own day is the honest answer.
+KEEP_BOOKING_MSG = {
+    "en": "Sorry — I can't get you in any earlier for this kind of work. Your booking on {day} stays as it is. 🙏",
+    "ru": "К сожалению, раньше для такой работы записать не получается. Ваша запись на {day} остаётся. 🙏",
+    "lt": "Deja, tokiam darbui anksčiau įrašyti negaliu. Jūsų registracija {day} lieka. 🙏",
+    "ro": "Ne pare rău — pentru acest tip de lucrare nu vă pot programa mai devreme. Programarea dvs. din {day} "
+          "rămâne. 🙏",
+}
+# Review 22 Nov: only when they asked to come SOONER - a second car on the same phone is a new booking.
+_WANTS_SOONER_RE = re.compile(
+    r"\b(?:earlier|sooner|asap|urgent\w*|quicker|faster|before\s+(?:that|then)|any\s+chance|tomorrow"
+    r"|bring\s+(?:it\s+)?forward)\b|раньше|пораньше|срочно|mai\s+devreme|urgent|anksčiau|skubiai",
+    re.IGNORECASE)
+
+
+def _own_next_booking(user: str) -> str:
+    """The customer's earliest booking from tomorrow on (ISO date), or ''."""
+    digits = "".join(c for c in str(user) if c.isdigit())
+    if len(digits) < 7:
+        return ""
+    try:
+        with closing(db()) as conn:
+            r = conn.execute(
+                "SELECT MIN(date) FROM bookings WHERE date > ? AND"
+                " REPLACE(REPLACE(COALESCE(phone,''),' ',''),'+','') LIKE ?",
+                (now_local().date().isoformat(), "%" + digits[-9:])).fetchone()
+        return (r[0] or "") if r else ""
+    except Exception:
+        return ""
+
+
+def _alt_to_date(alt: str):
+    """'Thursday 03 December' -> date (this year or next), or None."""
+    today = now_local().date()
+    try:
+        d = datetime.strptime(f"{alt} {today.year}", "%A %d %B %Y").date()
+    except ValueError:
+        return None
+    if d < today - timedelta(days=30):
+        d = d.replace(year=d.year + 1)
+    return d
+
+
 # Templated "that day is full" message, per language (used when a booking hits a full day).
 FULL_DAY_MSG = {
     "en": "Sorry, that day is now fully booked. \U0001F64f Could we do a different day? "
@@ -5807,6 +5851,25 @@ NOT_OPEN_MSG = {
           "Spuneți-mi ce zi vă convine și vă programez.",
 }
 
+def nearest_job_days_note() -> str:
+    """[22 Nov 2026] The bot told Abubakr (11D55579, fuel leak) and Colm (89RN2442, smoke diagnosis) 'the earliest
+    is Monday, tomorrow' - a day with no hard-job place - and the guard then swapped in 3 December: offer, then
+    retract. The model gets the two answers worked out for it, from the same check the guard uses."""
+    try:
+        hard = next_day_for_job("diagnostics")
+        other = next_day_for_job("brake pads")
+        return ("\nNEAREST DAY FOR A HARD JOB (diagnostics, injectors, a fuel or oil leak, smoke, turbo, clutch, "
+                f"engine, gearbox, electrical faults, suspension, wheel bearings): {hard}. "
+                f"NEAREST DAY FOR ANY OTHER JOB THAT IS NOT A SERVICE: {other}. For those jobs NEVER offer, suggest "
+                "or call 'the earliest' any day before these - not 'tomorrow', not 'Monday' - even when the customer "
+                "asks for sooner or says it is urgent. If they already have a booking and want it sooner, and no "
+                "earlier day is free for their job, tell them their booked day is the earliest - never offer a day "
+                "you cannot book.")
+    except Exception:
+        log.exception("nearest_job_days_note failed")
+        return ""
+
+
 def availability_block() -> str:
     """Real-time availability for the next 4 weeks, to inject into the prompt."""
     today = now_local().date()
@@ -5911,6 +5974,7 @@ def availability_block() -> str:
          + (" - a Saturday: offer it FIRST, then the nearest weekday if they prefer one"
             if nearest_service.weekday() == 5 else " - offer it first")
          if nearest_service else "") +
+        nearest_job_days_note() +
         bank_holidays_note(start + timedelta(days=28), start + timedelta(days=393)) +
         "\n\nNever tell a customer a day is full when the list shows space for their kind "
         "of job, and never invent availability beyond this list — for dates past the list, "
@@ -10735,7 +10799,10 @@ _OFFER_HINT_RE = re.compile(
     r"would that (?:suit|work)|does that (?:suit|work)|would .{0,25} suit you|"
     r"we (?:have|do have) (?:space|room|a slot|availability)|we could take|"
     r"i can offer|i could offer|shall i (?:book|put)|how about|what about|"
-    r"could we do|can we do|we could do",
+    r"could we do|can we do|we could do|"
+    # [22 Nov 2026] "The earliest I can get you in is Monday 23 November, which is tomorrow" (Abubakr 11D55579)
+    # was not read as an offer, so a full day went out unchecked
+    r"(?:the\s+)?earliest\s+(?:i|we)\s+(?:can|could)|(?:can|could)\s+(?:get|fit|squeeze)\s+you\s+in",
     re.IGNORECASE)
 
 def _recent_customer_words(user: str, limit: int = 4) -> str:
@@ -12755,6 +12822,14 @@ def guard_day_proposal(user: str, answer: str, need_hint: str = "",
         if reason and pd >= today and not _has_booking_on(user, pd.isoformat()):
             alt = next_day_for_job(need)
             lang = _guess_lang_code(text)
+            own = _own_next_booking(user)
+            alt_d = _alt_to_date(alt)
+            if (own and pd.isoformat() < own and (alt_d is None or alt_d.isoformat() >= own)
+                    and _WANTS_SOONER_RE.search(_newest_customer_text(user) or "")):
+                # nothing free before the day they already hold: keep it, never name a later one
+                log.info("Proposal for %s on %s replaced: keeps own booking %s (%s-full)", user, pd, own, reason)
+                return localize_dates(KEEP_BOOKING_MSG.get(lang, KEEP_BOOKING_MSG["en"]).format(
+                    day=date.fromisoformat(own).strftime("%A %d %B")), lang)
             if reason == "hard":
                 answer = localize_dates(HARD_FULL_MSG.get(lang, HARD_FULL_MSG["en"]).format(alt=alt), lang)
             else:
