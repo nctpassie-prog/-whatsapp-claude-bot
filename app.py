@@ -13265,7 +13265,7 @@ _HANDOVER_AGAIN_RE = re.compile(
     r"\s+again\b", re.IGNORECASE)
 _SORRY_WAIT_LEAD_RE = re.compile(r"^\s*(?:so\s+)?sorry\s+(?:for|about)\s+the\s+wait\s*[-—–,.!:]*\s*", re.IGNORECASE)
 # R11: only "We're here —" / "We're here!" opening a sentence (never "We're here, 12 Main St")
-_WE_HERE_RE = re.compile(r"(^|(?<=[.!?])\s+|\n\s*)we(?:'|’)?re\s+here\s*(?:[—–!]|\s-\s)\s*", re.IGNORECASE)
+_WE_HERE_RE = re.compile(r"(^|(?<=[.!?])\s+|\n\s*)we(?:'|’)?re\s+here\s*(?:[—–!]|\s-\s)\s*(\w?)", re.IGNORECASE)
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])(\s+)")
 # R1: worded so the older promise lists still read it as a promise (the chase, the ask counter and the
 # "bot moved on" checks must not take it for a real answer) - "the team will reply here".
@@ -13314,8 +13314,8 @@ def no_repeat_wording(user: str, answer: str) -> str:
                         if i % 2 == 0 and _PROMISE_VERB_RE.search(x) else x for i, x in enumerate(parts))
         try:
             if "is CLOSED" in clock_line():
-                t = _WE_HERE_RE.sub(lambda m: m.group(1), t)
-                t = re.sub(r"(^|[.!?]\s+|\n\s*)([a-z])", lambda m: m.group(1) + m.group(2).upper(), t)
+                # only the word that now opens the sentence gets its capital (never "e.g." elsewhere)
+                t = _WE_HERE_RE.sub(lambda m: m.group(1) + m.group(2).upper(), t)
         except Exception:
             pass
         if _HANDOVER_SAID_RE.search(t) and _unanswered_handover_before(user):
