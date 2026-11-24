@@ -8197,6 +8197,22 @@ _ASSIST_LR_OK_RE = re.compile(r"\bheadl|\bbulbs?\b|\bwipers?\b|\bbatter(?:y|ies)
                               re.IGNORECASE)
 
 
+LR_REPAIR_GATE = os.environ.get("LR_REPAIR_GATE", "1") != "0"
+_LR_GATE_RE = re.compile(_ASSIST_LR_RE.pattern + r"|\b(?:discovery|defender)\b", re.IGNORECASE)
+LR_REPAIR_MSG = {
+    "en": ("Sorry — on Land Rovers and Range Rovers we only do services, headlights, bulbs, wipers, batteries, tyres "
+           "and NCT test runs, so we can't book this job in. A Land Rover specialist is the best place for it."),
+    "ro": ("Ne pare rău — la Land Rover și Range Rover facem doar service, faruri, becuri, ștergătoare, baterii, "
+           "anvelope și duceri la testul NCT, așa că nu putem programa această lucrare. Un service specializat Land "
+           "Rover este cea mai bună variantă."),
+    "ru": ("К сожалению, на Land Rover и Range Rover мы делаем только сервис, фары, лампочки, дворники, аккумуляторы, "
+           "шины и поездки на NCT, поэтому эту работу записать не можем. Лучше обратиться к специалисту по Land Rover."),
+    "lt": ("Atsiprašome — Land Rover ir Range Rover automobiliams atliekame tik techninę priežiūrą, žibintus, "
+           "lemputes, valytuvus, akumuliatorius, padangas ir NCT apžiūras, todėl šio darbo užregistruoti negalime. "
+           "Geriausia kreiptis į Land Rover specialistą."),
+}
+
+
 def _assist_marker_fields(raw: str) -> dict:
     """The BOOKING marker's fields ({} when there is none)."""
     m = BOOKING_RE.search(raw or "")
@@ -13218,6 +13234,147 @@ def after_new_booking(user: str, booking: dict, source: str, regcheck: bool = Tr
     except Exception:
         log.exception("Double-booking check failed for %s", bf.get("phone"))
 
+
+# ── [24 Nov 2026] owner "yes fix all 4" ─────────────────────────────────────────────────────────────────────
+# (a) Charlie …318 (headlights, 23 Nov 08:02): "did you forget about me?" -> "Good morning, Charlie! We're here - I've
+# passed this to the team again" (closed till 9, and the third "passed" in his chat). Owner 22 Nov: "do not repeat".
+NO_REPEAT_HANDOVER = os.environ.get("NO_REPEAT_HANDOVER", "1") != "0"
+_HANDOVER_SAID_RE = re.compile(
+    r"\b(?:I(?:'|’)?ve|I\s+have|I(?:'|’)?ll|I\s+will|we(?:'|’)?ve|we\s+have)\s+(?:just\s+)?(?:pass(?:ed)?|forward(?:ed)?"
+    r"|flag(?:ged)?|sen[dt])\b[^.!?\n]{0,80}\b(?:team|colleagues?|manager|owner)\b", re.IGNORECASE)
+_HANDOVER_AGAIN_RE = re.compile(
+    r"(\b(?:pass(?:ed)?|forward(?:ed)?|flag(?:ged)?|sen[dt])\b[^.!?\n]{0,80}?\b(?:team|colleagues?|manager|owner))"
+    r"\s+again\b", re.IGNORECASE)
+_SORRY_WAIT_LEAD_RE = re.compile(r"^\s*(?:so\s+)?sorry\s+(?:for|about)\s+the\s+wait\s*[-—–,.!:]*\s*", re.IGNORECASE)
+_WE_HERE_RE = re.compile(r"\bwe(?:'|’)?re\s+here\s*[-—–,!.]+\s*", re.IGNORECASE)
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+HANDOVER_SHORT = "The team has your message 👍"
+# (d) "Lenka or one of the team will look into this personally" (garage askbot, 24 Nov): no names, no "personally"
+_NAME_OR_TEAM_RE = re.compile(r"\b(?:Lenka|Dima|Vlad|Tadas|Boris|Mick)\s+or\s+(?:one\s+of\s+)?(?:the|our)\s+team\b",
+                              re.IGNORECASE)
+_PROMISE_VERB_RE = re.compile(r"\b(?:look(?:s|ing)?\s+(?:into|after|at)|get\s+back|contact|call|sort|deal\s+with"
+                              r"|be\s+in\s+touch|reach\s+out|follow\s+up)\b", re.IGNORECASE)
+
+
+def _unanswered_handover_before(user: str) -> bool:
+    """An earlier bot reply in this chat (3 days) already said it was passed to the team, and no colleague has
+    written since."""
+    try:
+        with closing(db()) as conn:
+            rows = conn.execute("SELECT role, content FROM messages WHERE wa_user = ? AND ts >= ?"
+                                " AND role IN ('assistant', 'staff') ORDER BY id DESC LIMIT 20",
+                                (user, time.time() - 3 * 86400)).fetchall()
+    except Exception:
+        return False
+    for role, content in rows:
+        if role == "staff":
+            return False
+        if _HANDOVER_SAID_RE.search(content or ""):
+            return True
+    return False
+
+
+def no_repeat_wording(user: str, answer: str) -> str:
+    """(a)+(d) Last words before the reply goes: never "again" after "passed to the team", never a second
+    "passed to the team" while the first is still unanswered (one short line instead), no "We're here" while we
+    are closed, no "Lenka or one of the team", no "personally" in a promise. The alerts were decided before this
+    on the model's own words - this only changes what the customer reads."""
+    if not answer or not NO_REPEAT_HANDOVER:
+        return answer
+    try:
+        t = _HANDOVER_AGAIN_RE.sub(r"\1", answer)
+        t = _NAME_OR_TEAM_RE.sub("the team", t)
+        t = re.sub(r"(^|[.!?]\s+|\n\s*)the team\b", lambda m: m.group(1) + "The team", t)
+        t = " ".join(re.sub(r"\s+personally\b", "", x, flags=re.IGNORECASE) if _PROMISE_VERB_RE.search(x) else x
+                     for x in _SENT_SPLIT_RE.split(t)) if "personally" in t.lower() else t
+        try:
+            if "is CLOSED" in clock_line():
+                t = _WE_HERE_RE.sub("", t)
+        except Exception:
+            pass
+        if _HANDOVER_SAID_RE.search(t) and _unanswered_handover_before(user):
+            t = _SORRY_WAIT_LEAD_RE.sub("", t)
+            out, done = [], False
+            for x in _SENT_SPLIT_RE.split(t):
+                if _HANDOVER_SAID_RE.search(x):
+                    if not done:
+                        # keep a greeting in front of it ("Good morning, Charlie! I've passed ...")
+                        g = re.match(r"^((?:hi|hello|hey|good\s+(?:morning|afternoon|evening))\b[^.!?—–-]{0,30}[,!—–-]\s*)",
+                                     x, re.IGNORECASE)
+                        out.append((g.group(1) if g else "") + HANDOVER_SHORT)
+                        done = True
+                    continue
+                out.append(x)
+            t2 = " ".join(p for p in out if p.strip()).strip()
+            if t2:
+                log.info("Repeat 'passed to the team' for %s - one short line instead", user)
+                t = t2
+        t = re.sub(r"[ \t]{2,}", " ", t).strip()
+        return t or answer
+    except Exception:
+        log.exception("no_repeat_wording failed")
+        return answer
+
+
+# (c) Ivan …850 (garage, 23 Nov): a Romanian chat got "Just to confirm: Land Rover ... Shall I book you in?" in
+# English. A reply written in English to a customer who writes in Romanian, Russian or Lithuanian - and whose chat the
+# bot was already answering in that language - is translated before it goes. Numbers, regs and prices are checked to
+# survive; on any doubt the English goes, as before.
+REPLY_LANG_FIX = os.environ.get("REPLY_LANG_FIX", "1") != "0"
+_RO_PLAIN_RE = re.compile(r"\b(?:mul[tț]umesc|multumim|mersi|ma[sș]ina|ma[sș]inii|bun[aă]\s+ziua|vreau|sunte[tț]i"
+                          r"|ave[tț]i|c[aâ]t\s+cost[aă]|m[aâ]ine|ast[aă]zi|programare|pentru|trebuie|nu\s+pot)\b",
+                          re.IGNORECASE)
+_EN_WORDS_RE = re.compile(r"\b(?:the|you|your|book|booked|confirm|drop-off|shall|between|please|we|our|and|is|for)\b",
+                          re.IGNORECASE)
+_LANG_NAMES = {"ro": "Romanian", "ru": "Russian", "lt": "Lithuanian"}
+
+
+def _lang_of(text: str) -> str:
+    # names don't count ("Hi, I'm Šarūnas" is English) - capitalised words are left out, as localize_dates does
+    text = re.sub(r"\b[^\W\d_][\w'’-]*", lambda m: "" if m.group(0)[:1].isupper() else m.group(0), text or "")
+    code = _guess_lang_code(text)
+    if code == "en" and _RO_PLAIN_RE.search(text):
+        code = "ro"
+    return code
+
+
+def _chat_lang(user: str) -> str:
+    """ro / ru / lt only when BOTH the customer's recent words and the bot's own last reply are in it."""
+    try:
+        cust = _lang_of(" ".join(_recent_customer_messages(user, limit=4)))
+        if cust not in _LANG_NAMES:
+            return "en"
+        with closing(db()) as conn:
+            row = conn.execute("SELECT content FROM messages WHERE wa_user = ? AND role = 'assistant'"
+                               " AND ts >= ? ORDER BY id DESC LIMIT 1", (user, time.time() - 18 * 3600)).fetchone()
+        return cust if row and _lang_of(row[0]) == cust else "en"
+    except Exception:
+        return "en"
+
+
+def match_reply_language(user: str, answer: str) -> str:
+    if not REPLY_LANG_FIX or not answer or len(_EN_WORDS_RE.findall(answer)) < 4 or _lang_of(answer) != "en":
+        return answer
+    code = _chat_lang(user)
+    if code not in _LANG_NAMES:
+        return answer
+    try:
+        out = _call_claude([{"role": "user", "content": answer}],
+                           f"Translate this WhatsApp message from a car workshop into {_LANG_NAMES[code]}. Keep every "
+                           "number, date, registration, price, name, address, link and emoji exactly as written. "
+                           "Reply with ONLY the translated message - nothing else.", user)
+        out = strip_markup_debris(strip_marker_leftovers(out or "")).strip()
+        nums = set(re.findall(r"\d+", answer))
+        if (out and _lang_of(out) == code and nums <= set(re.findall(r"\d+", out))
+                and "<<<" not in out and len(out) < 3 * len(answer) + 80):
+            log.info("Reply for %s was in English in a %s chat - translated", user, code)
+            return out
+        log.warning("Translation for %s did not pass the checks - English kept", user)
+    except Exception:
+        log.exception("Reply translation failed for %s - English kept", user)
+    return answer
+
+
 def _finish_reply(user: str, answer: str) -> str:
     """Strip hidden markers, notify the owner, store and return the customer reply."""
     raw_answer = answer
@@ -13303,6 +13460,20 @@ def _finish_reply(user: str, answer: str) -> str:
             log.info("Booking for %s rejected: missing %s", booking.get("date"), missing)
             answer = f"Just before I book you in — could I get {missing} please? 👍"
             answer = localize_dates(answer)   # [thu29 item 8]
+            save_message(user, "assistant", answer)
+            return answer
+        # [24 Nov 2026] (b) owner's Land Rover rule in code: Ivan …850 (Discovery Sport 171D25754, DPF + won't
+        # start) went in for Mon 7 Dec. A service, headlights, bulbs, wipers, a battery, tyres or an NCT/CVRT test
+        # run still book as normal.
+        if (not is_owner and not already_booked and LR_REPAIR_GATE
+                and _LR_GATE_RE.search(booking.get("car", "") or "")
+                and not (saturday_service_only(booking.get("need", "") or "")
+                         or _ASSIST_LR_OK_RE.search(booking.get("need", "") or ""))):
+            log.info("Booking for %s refused: Land Rover repair (%s)", user, booking.get("need", ""))
+            _lc = reminder_lang_code(booking.get("lang", ""))
+            if _lc == "en":
+                _lc = _chat_lang(user) if _chat_lang(user) in LR_REPAIR_MSG else "en"
+            answer = LR_REPAIR_MSG.get(_lc, LR_REPAIR_MSG["en"])
             save_message(user, "assistant", answer)
             return answer
         # Hard safety net: never confirm a booking on a day that is already full.
@@ -13737,6 +13908,9 @@ def _finish_reply(user: str, answer: str) -> str:
         note_older_reading(user, before_net, answer, raw_answer)
     if not is_owner:
         answer = plain_job_words(answer, user)   # last: no internal booking words (1 Oct 2026)
+    if not is_owner and answer != BLANK_REPLY_FALLBACK:
+        answer = no_repeat_wording(user, answer)       # [24 Nov 2026] (a) + (d)
+        answer = match_reply_language(user, answer)    # [24 Nov 2026] (c)
     answer = localize_dates(answer)   # [thu29 item 8]
     save_message(user, "assistant", answer)
     return answer
