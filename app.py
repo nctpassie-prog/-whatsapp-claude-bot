@@ -5627,6 +5627,41 @@ HARD_FULL_MSG = {
           "Vă convine?",
 }
 
+# [29 Nov 2026] Abin 162G4678 (27 Nov) asked for a pre-NCT check today: "1 slot left today", then "nearest
+# day Monday", then "1 slot today" again - the slot was for a SERVICE, the check on its own could not have it.
+# When the refused job is a pre-NCT check on its own and the same day still takes a service, say so plainly.
+# SERVICE_ALT_LINE=0 undoes.
+SERVICE_ALT_LINE = os.getenv("SERVICE_ALT_LINE", "1") != "0"
+_PRE_NCT_RE = re.compile(r"pre[\s-]?nct|pre[\s-]?test", re.IGNORECASE)
+SERVICE_ALT_MSG = {
+    "en": "{day} still has a place for a service — the pre-NCT check is free with it. Would you like that instead?",
+    "ru": "На {day} ещё есть место на сервис — проверка перед NCT с ним бесплатно. Хотите так?",
+    "lt": "{day} dar yra vieta servisui — patikra prieš NCT su juo nemokama. Ar norėtumėte taip?",
+    "ro": "{day} mai are un loc pentru o revizie — verificarea pre-NCT este gratuită odată cu ea. Doriți așa?",
+}
+
+
+def service_alt_line(lang: str, date_str: str, need: str) -> str:
+    """' <day> still has a place for a service...' - only for a pre-NCT check on its own, refused for a day
+    that still takes a service. '' otherwise (and on any error)."""
+    try:
+        if not SERVICE_ALT_LINE or not _PRE_NCT_RE.search(need or "") or counts_as_service(need or ""):
+            return ""
+        d = date.fromisoformat(date_str)
+        if d < now_local().date() or day_full_reason(date_str, "service + pre-NCT check"):
+            return ""
+        today = now_local().date()
+        day = ("today" if d == today else "tomorrow" if d == today + timedelta(days=1)
+               else d.strftime("%A %d %B"))
+        if lang in ("ru", "lt", "ro"):
+            day = d.strftime("%A %d %B")
+        line = SERVICE_ALT_MSG.get(lang, SERVICE_ALT_MSG["en"]).format(day=day)
+        return " " + line[0].upper() + line[1:]
+    except Exception:
+        log.exception("service_alt_line failed")
+        return ""
+
+
 # [22 Nov 2026] They already hold a booking and asked for sooner (Abubakr 11D55579 held Wed 2 Dec, was told
 # "nearest free day is Thursday 03 December" - a day AFTER his own): their own day is the honest answer.
 KEEP_BOOKING_MSG = {
@@ -12902,7 +12937,8 @@ def guard_day_proposal(user: str, answer: str, need_hint: str = "",
                 return localize_dates(KEEP_BOOKING_MSG.get(lang, KEEP_BOOKING_MSG["en"]).format(
                     day=date.fromisoformat(own).strftime("%A %d %B")), lang)
             if reason == "hard":
-                answer = localize_dates(HARD_FULL_MSG.get(lang, HARD_FULL_MSG["en"]).format(alt=alt), lang)
+                answer = localize_dates(HARD_FULL_MSG.get(lang, HARD_FULL_MSG["en"]).format(alt=alt)
+                                        + service_alt_line(lang, pd.isoformat(), need), lang)
             else:
                 answer = localize_dates(full_day_text(lang, pd.isoformat(), need), lang)
             log.info("Proposal for %s on %s replaced: %s-full (job=%r, %s)",
@@ -13564,7 +13600,8 @@ def _finish_reply(user: str, answer: str) -> str:
                      "Saturday services only)", booking.get("date"))
             answer = HARD_FULL_MSG.get(
                 reminder_lang_code(booking.get("lang", "")), HARD_FULL_MSG["en"]
-            ).format(alt=alt)
+            ).format(alt=alt) + service_alt_line(reminder_lang_code(booking.get("lang", "")),
+                                                 booking.get("date", ""), booking.get("need", ""))
             answer = localize_dates(answer)   # [thu29 item 8]
             save_message(user, "assistant", answer)
             _saturday_refusal_alert(user, booking)
@@ -26276,7 +26313,9 @@ def ask_gemini_video(user: str, b64: str, mime: str, caption: str) -> str:
         (f"The customer wrote with it: \"{note}\". " if note else "") +
         "The customer sent this video - most likely a fault on their car (a noise, smoke, a warning light, a "
         "leak, a light that flickers) or damage. Watch it and LISTEN to it. Reply with ONE short message: say in "
-        "plain words what you can see or hear, and what they'd like done if that is unclear. NEVER give a firm "
+        "plain words what you can see or hear (e.g. 'the strip isn't lighting up'), and what they'd like done if "
+        "that is unclear. Never say you can see 'the fault' or what is wrong - only what it shows; the team judges "
+        "the cause (owner 29 Nov 2026). NEVER give a firm "
         "diagnosis or a price from a video - say it needs a proper look and help them book that in. Tell them "
         "the team will look at the video too - never say when and never name anyone. Never mention files, "
         "formats or that you watched a video. If you can't make anything out, say so warmly and ask what it shows.")
@@ -26620,6 +26659,45 @@ def _voice_availability() -> str:
         out.append(_entry)
     return out
 
+# [29 Nov 2026] Sridhar 05WW11300 (27 Nov) left a phone message - "repaired after NCT fail for brake pipe",
+# a courtesy car, a missing invoice - and five minutes later the voice agent booked "service" for that day,
+# and he got a written "Job: service". A plain-service booking from a caller whose own message from the
+# last 30 minutes names repair work is sent back ONCE per call with their words, so the agent books the real
+# job. A second try with the same job goes through (never a loop). VOICE_JOB_CHECK=0 undoes.
+VOICE_JOB_CHECK = os.getenv("VOICE_JOB_CHECK", "1") != "0"
+_BARE_SERVICE_RE = re.compile(r"\s*(?:a\s+)?(?:general\s+|full\s+|car\s+|annual\s+)?service\s*\.?\s*", re.IGNORECASE)
+_VOICE_REPAIR_RE = re.compile(r"nct\s+fail|failed\s+(?:the\s+|its\s+|his\s+|her\s+)?nct|brake|repair|fault|"
+                              r"warning\s+light|clutch|gearbox|exhaust|suspension|noise|leak|diagnos", re.IGNORECASE)
+_voice_job_asked: dict = {}
+
+
+def voice_job_mismatch(caller: str, call_id: str, need: str) -> str:
+    """The caller's own phone message (last 30 min) when it names repair work and the job is a bare
+    'service' - once per call. '' = book as asked (also on any error)."""
+    try:
+        if not VOICE_JOB_CHECK or not caller or not _BARE_SERVICE_RE.fullmatch(need or ""):
+            return ""
+        key = call_id or caller
+        now = time.time()
+        for k in [k for k, t in _voice_job_asked.items() if now - t > 3600]:
+            _voice_job_asked.pop(k, None)
+        if key in _voice_job_asked:
+            return ""
+        with closing(db()) as conn:
+            rows = conn.execute("SELECT content FROM messages WHERE wa_user = ? AND role = 'user' AND ts >= ? "
+                                "AND content LIKE '[phone message via the voice agent]%' ORDER BY ts DESC LIMIT 3",
+                                (caller, now - 1800)).fetchall()
+        for (content,) in rows:
+            note = (content or "").replace("[phone message via the voice agent]", "", 1).strip()
+            if _VOICE_REPAIR_RE.search(note):
+                _voice_job_asked[key] = now
+                return note[:240]
+        return ""
+    except Exception:
+        log.exception("voice_job_mismatch failed")
+        return ""
+
+
 @app.post("/retell/fn")
 async def retell_function(request: Request):
     """Retell custom-function webhook: one endpoint, dispatch on the function name."""
@@ -26748,6 +26826,13 @@ async def retell_function(request: Request):
             return {"booked": False, "reason": "still need the car make and model before I can book this"}
         if not clean_reg(fields["reg"]):
             return {"booked": False, "reason": "still need the car registration number before I can book this"}
+        _said = voice_job_mismatch(caller, str(call.get("call_id") or ""), fields["need"])
+        if _said:
+            return {"booked": False, "reason": (
+                f"not booked yet - the caller's own message said: \"{_said}\". That is repair work, not a plain "
+                "service. Ask the caller what the car needs done on this visit and put THEIR words in job (for "
+                "example 'NCT fail - brake pipe repair'), then call book_appointment again. If they really want "
+                "just a service, book 'service' again")}
         added = save_booking(fields)
         if added:
             voice_cal = False

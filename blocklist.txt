@@ -65,3 +65,5 @@
 353879474819  # injector supplier, talks to the team in Russian (week check 19 Nov 2026)
 353852319873  # staff - owner, 19 Nov 2026: "ignore both numbers this is staff"
 353851290438  # staff - owner, 19 Nov 2026: "ignore both numbers this is staff"
+353851220444  # Russian friend/partner of the team, talks to Dima (owner 29 Nov 2026: fix all)
+353894804601  # mechanic/partner orders parts (wheel sensor) - not a customer chat (owner 29 Nov 2026: fix all)
