@@ -5647,10 +5647,22 @@ def service_alt_line(lang: str, date_str: str, need: str) -> str:
     try:
         if not SERVICE_ALT_LINE or not _PRE_NCT_RE.search(need or "") or counts_as_service(need or ""):
             return ""
-        d = date.fromisoformat(date_str)
-        if d < now_local().date() or day_full_reason(date_str, "service + pre-NCT check"):
+        # review 29 Nov: the pre-NCT check ON ITS OWN - "brake repair + pre-NCT check" is a repair, never this
+        _rest = re.sub(r"pre[\s-]?nct|pre[\s-]?test|\b(?:the|a|an|and|with|just|only|car|check|checks|checking|"
+                       r"inspection|inspect|test|nct|please|for|on|my|\+|&|,|\.)\b|[+&,.\-/()]", " ", need,
+                       flags=re.IGNORECASE)
+        if _rest.strip():
             return ""
-        today = now_local().date()
+        d = date.fromisoformat(date_str)
+        now = now_local()
+        today = now.date()
+        if d < today or day_capacity(d) == 0 or day_full_reason(date_str, "service + pre-NCT check"):
+            return ""
+        if d == today:
+            # review 29 Nov: never "today still has a place" in the last hour or after closing
+            _h = hours_on(d)
+            if not _h or now.hour >= _h[1] - 1:
+                return ""
         day = ("today" if d == today else "tomorrow" if d == today + timedelta(days=1)
                else d.strftime("%A %d %B"))
         if lang in ("ru", "lt", "ro"):
