@@ -16101,14 +16101,16 @@ _MECH_CANON = {"yu": "yur", "yura": "yur", "se": "ser", "io": "ion", "nic": "nik
 _LABOUR_AMT_RE = re.compile(r"labou?r\D{0,12}(\d{2,4})", re.IGNORECASE)
 _JOB_REG_RE = re.compile(r"\b(\d{2,3}[A-Za-z]{1,2}\d{1,6})\b")
 # [30 Nov 2026] owner: "oil + filter - its service also" (Ford 07RN3236 'Oil + oil fitler 120e' counted €0).
-_MECH_SERVICE_RE = re.compile(r"servic|\boil\b[^\n]{0,15}\bfi(?:lt|tl)er", re.IGNORECASE)
+_MECH_SERVICE_RE = re.compile(r"servic|\boil\s*(?:\+|&|and|,)?\s*(?:oil\s+)?fi(?:lt|tl)er\b"
+                              r"(?!\s*(?:housing|cooler|seal|cap|gasket))", re.IGNORECASE)
 _MECH_ITEM_RE = re.compile(r"\d\s*(?:e|€|eur)\b", re.IGNORECASE)
 
 
 def _mech_items(text: str) -> set:
     """The priced lines of a ready-message (not the Total) - to spot a re-sent, extended copy."""
+    # review 30 Nov: bare "Labour 60e" lines repeat across different jobs - never part of the match
     return {re.sub(r"\s+", " ", ln.strip().lower()) for ln in (text or "").splitlines()
-            if _MECH_ITEM_RE.search(ln) and not re.match(r"\s*total", ln, re.IGNORECASE)}
+            if _MECH_ITEM_RE.search(ln) and not re.match(r"\s*(?:total|labou?r\b)", ln, re.IGNORECASE)}
 
 
 def _mech_tags(text: str) -> list:
@@ -16164,7 +16166,8 @@ def send_weekly_mechanic_report(force: bool = False, week_of: str = "") -> None:
         rows = conn.execute("SELECT content, ts FROM messages WHERE role = 'staff'"
                             " AND ts >= ? AND ts < ? ORDER BY ts",
                             (week_start.timestamp(), week_end.timestamp())).fetchall()
-    # a later message in the window may supersede the last one of the week: look 4 days past the end
+    # a later message may supersede one late in the week: look 4 days past the end (helps a re-run of a
+    # past week; the live Saturday run cannot see a Monday re-send yet - it then counts in both weeks)
     try:
         with closing(db()) as conn:
             _later = conn.execute("SELECT content, ts FROM messages WHERE role = 'staff'"
