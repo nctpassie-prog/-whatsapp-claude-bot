@@ -16100,6 +16100,49 @@ MECHANIC_REPORT_HOUR = int(os.environ.get("MECHANIC_REPORT_HOUR", "19"))
 _MECH_CANON = {"yu": "yur", "yura": "yur", "se": "ser", "io": "ion", "nic": "nik"}
 _LABOUR_AMT_RE = re.compile(r"labou?r\D{0,12}(\d{2,4})", re.IGNORECASE)
 _JOB_REG_RE = re.compile(r"\b(\d{2,3}[A-Za-z]{1,2}\d{1,6})\b")
+# [30 Nov 2026] owner: "oil + filter - its service also" (Ford 07RN3236 'Oil + oil fitler 120e' counted €0).
+_MECH_SERVICE_RE = re.compile(r"servic|\boil\b[^\n]{0,15}\bfi(?:lt|tl)er", re.IGNORECASE)
+_MECH_ITEM_RE = re.compile(r"\d\s*(?:e|€|eur)\b", re.IGNORECASE)
+
+
+def _mech_items(text: str) -> set:
+    """The priced lines of a ready-message (not the Total) - to spot a re-sent, extended copy."""
+    return {re.sub(r"\s+", " ", ln.strip().lower()) for ln in (text or "").splitlines()
+            if _MECH_ITEM_RE.search(ln) and not re.match(r"\s*total", ln, re.IGNORECASE)}
+
+
+def _mech_tags(text: str) -> list:
+    """The mechanic codes on the line after 'nctpass.ie' ([] when unsigned)."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    idx = max((i for i, ln in enumerate(lines) if "nctpass.ie" in ln.lower()), default=-1)
+    if 0 <= idx < len(lines) - 1:
+        cand = lines[idx + 1].lower()
+        if re.fullmatch(r"[a-z ]{1,20}", cand) and not cand.startswith("note"):
+            return [_MECH_CANON.get(t, t) for t in cand.split()]
+    return []
+
+
+def _mech_superseded(rows: list) -> set:
+    """Indexes of ready-messages Dima re-sent later for the SAME reg within 4 days with every priced
+    line again (plus more) - only the latest copy counts (Mini 151D54937, 23+24 Nov 2026, counted twice)."""
+    out, parsed = set(), []
+    for i, (content, ts) in enumerate(rows):
+        text = content or ""
+        reg = _JOB_REG_RE.search(text)
+        parsed.append(((reg.group(1).upper() if reg else ""), _mech_items(text), ts or 0,
+                       "is ready" in text.lower(), _mech_tags(text)))
+    for i, (reg, items, ts, ready, tags) in enumerate(parsed):
+        if not ready or not reg or not items or not tags:
+            continue
+        for j in range(i + 1, len(parsed)):
+            reg2, items2, ts2, ready2, tags2 = parsed[j]
+            # review 30 Nov: only a copy signed by the SAME mechanic(s) replaces it - an unsigned re-send
+            # must never move the job out of the mechanic's column
+            if (ready2 and reg2 == reg and 0 <= ts2 - ts <= 4 * 86400 and items <= items2
+                    and sorted(tags2) == sorted(tags)):
+                out.add(i)
+                break
+    return out
 
 def send_weekly_mechanic_report(force: bool = False, week_of: str = "") -> None:
     """Saturday evening: labour earned per mechanic this week (Mon-Sat), parsed
@@ -16118,13 +16161,25 @@ def send_weekly_mechanic_report(force: bool = False, week_of: str = "") -> None:
             hour=0, minute=0, second=0, microsecond=0)
     week_end = week_start + timedelta(days=7)
     with closing(db()) as conn:
-        rows = conn.execute("SELECT content FROM messages WHERE role = 'staff'"
+        rows = conn.execute("SELECT content, ts FROM messages WHERE role = 'staff'"
                             " AND ts >= ? AND ts < ? ORDER BY ts",
                             (week_start.timestamp(), week_end.timestamp())).fetchall()
+    # a later message in the window may supersede the last one of the week: look 4 days past the end
+    try:
+        with closing(db()) as conn:
+            _later = conn.execute("SELECT content, ts FROM messages WHERE role = 'staff'"
+                                  " AND ts >= ? AND ts < ? ORDER BY ts",
+                                  (week_end.timestamp(), week_end.timestamp() + 4 * 86400)).fetchall()
+        _skip = _mech_superseded(list(rows) + list(_later))
+    except Exception:
+        log.exception("Mechanic report: superseded check failed - every message counts")
+        _skip = set()
     seen, stat = set(), {}
     unassigned = 0.0
     unassigned_jobs = no_labour = 0
-    for (content,) in rows:
+    for _i, (content, _ts) in enumerate(rows):
+        if _i in _skip:
+            continue      # Dima re-sent this car's ready-message with more on it - the later one counts
         text = content or ""
         if "is ready" not in text.lower():
             continue
@@ -16133,7 +16188,7 @@ def send_weekly_mechanic_report(force: bool = False, week_of: str = "") -> None:
         labour = sum(float(a) for a in _LABOUR_AMT_RE.findall(text))
         # House rule: a service counts as €60 labour for the mechanic, on top of
         # any separately-listed labour lines.
-        if re.search(r"servic", text, re.IGNORECASE):
+        if _MECH_SERVICE_RE.search(text):
             labour += 60.0
         # House rule: ECU remaps are Nik's work — credit the remap money to nik
         # no matter whose code signs the message.
@@ -16146,14 +16201,7 @@ def send_weekly_mechanic_report(force: bool = False, week_of: str = "") -> None:
         if remap:
             jobs, total = stat.get("nik", (0, 0.0))
             stat["nik"] = (jobs + 1, total + remap)
-        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        idx = max((i for i, ln in enumerate(lines) if "nctpass.ie" in ln.lower()),
-                  default=-1)
-        tags = []
-        if 0 <= idx < len(lines) - 1:
-            cand = lines[idx + 1].lower()
-            if re.fullmatch(r"[a-z ]{1,20}", cand) and not cand.startswith("note"):
-                tags = [_MECH_CANON.get(t, t) for t in cand.split()]
+        tags = _mech_tags(text)
         if labour == 0:
             no_labour += 1
         if not tags:
