@@ -1193,6 +1193,16 @@ WHICH_BOOKING_MSG = {
           "{list}\nSpuneți-mi mașina sau ziua și mă ocup.",
 }
 
+WHICH_ONE_MSG = {
+    "en": "Of course \U0001F64f just to check — is it this booking you'd like to cancel?\n{list}\nJust tell me "
+          "and I'll sort it.",
+    "ru": "Конечно \U0001F64f уточню — отменить эту запись?\n{list}\nНапишите, и я всё сделаю.",
+    "lt": "Žinoma \U0001F64f patikslinu — ar atšaukti šią registraciją?\n{list}\nParašykite, ir viską "
+          "sutvarkysiu.",
+    "ro": "Desigur \U0001F64f doar să verific — doriți să anulez această programare?\n{list}\nSpuneți-mi și mă ocup.",
+}
+
+
 def which_booking_question(rows: list) -> str:
     """Ask the customer WHICH booking to cancel, naming each one.
 
@@ -1212,7 +1222,9 @@ def which_booking_question(rows: list) -> str:
     # Their own language, taken from whichever booking recorded one.
     lang = reminder_lang_code(
         next((b.get("lang", "") for b in rows if b.get("lang")), ""))
-    return localize_dates(WHICH_BOOKING_MSG.get(lang, WHICH_BOOKING_MSG["en"]).format(
+    lines = list(dict.fromkeys(lines))      # [2 Dec 2026] two identical rows read as one line
+    msgs = WHICH_ONE_MSG if len(lines) == 1 else WHICH_BOOKING_MSG
+    return localize_dates(msgs.get(lang, msgs["en"]).format(
         list="\n".join(lines)), lang)
 
 # Owner 11 Nov 2026: when a customer MOVES their booking in chat and the reply booked the new day but never cancelled
@@ -13318,6 +13330,7 @@ _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])(\s+)")
 # R1: worded so the older promise lists still read it as a promise (the chase, the ask counter and the
 # "bot moved on" checks must not take it for a real answer) - "the team will reply here".
 HANDOVER_SHORT = {"en": "The team will reply here 👍", "ro": "Am transmis echipei — vă vor răspunde aici 👍",
+                  "pl": "Przekazałem to zespołowi — odpowiedzą tutaj 👍",
                   "ru": "Я передам команде — вам ответят здесь 👍", "lt": "Perduosiu komandai — jums atsakys čia 👍"}
 # (d) "Lenka or one of the team will look into this personally" (garage askbot, 24 Nov): no names, no "personally"
 _NAME_OR_TEAM_RE = re.compile(r"\b(?:Lenka|Dima|Vlad|Tadas|Boris|Mick)\s+or\s+(?:one\s+of\s+)?(?:the|our)\s+team\b",
@@ -13342,6 +13355,21 @@ def _unanswered_handover_before(user: str) -> bool:
         if _HANDOVER_SAID_RE.search(content or ""):
             return True
     return False
+
+
+REPEAT_SILENCE = os.environ.get("REPEAT_SILENCE", "1") != "0"
+
+
+def _last_bot_was_short_handover(user: str) -> bool:
+    """The newest bot/colleague message in this chat (12 h) is the bot's own short 'the team will reply here'."""
+    try:
+        with closing(db()) as conn:
+            row = conn.execute("SELECT role, content FROM messages WHERE wa_user = ? AND ts >= ?"
+                               " AND role IN ('assistant', 'staff') ORDER BY id DESC LIMIT 1",
+                               (user, time.time() - 12 * 3600)).fetchone()
+        return bool(row) and row[0] == "assistant" and (row[1] or "").strip() in HANDOVER_SHORT.values()
+    except Exception:
+        return False
 
 
 def no_repeat_wording(user: str, answer: str) -> str:
@@ -13384,6 +13412,13 @@ def no_repeat_wording(user: str, answer: str) -> str:
                     continue
                 out.append(x)
             t2 = "".join(out).strip()
+            _lead = t2[:-len(short)].strip() if t2.endswith(short) else None
+            if t2 and REPEAT_SILENCE and _lead is not None and (not _lead or re.fullmatch(
+                    r"(?:hi|hello|hey|good\s+(?:morning|afternoon|evening))\b[^.!?]{0,30}[,!—–-]?", _lead, re.IGNORECASE)) \
+                    and _last_bot_was_short_handover(user):
+                # [2 Dec 2026] h …517 1 Dec: "The team will reply here 👍" three times while he stood outside
+                log.info("Third 'passed to the team' for %s - nothing sent, the alert stands", user)
+                return ""
             if t2:
                 log.info("Repeat 'passed to the team' for %s - one short line instead", user)
                 t = t2
@@ -13400,11 +13435,40 @@ def no_repeat_wording(user: str, answer: str) -> str:
 # survive; on any doubt the English goes, as before.
 REPLY_LANG_FIX = os.environ.get("REPLY_LANG_FIX", "1") != "0"
 _RO_PLAIN_RE = re.compile(r"\b(?:mul[tț]umesc|multumim|mersi|ma[sș]ina|ma[sș]inii|bun[aă]\s+ziua|vreau|sunte[tț]i"
-                          r"|ave[tț]i|c[aâ]t\s+cost[aă]|m[aâ]ine|ast[aă]zi|programare|pentru|trebuie|nu\s+pot)\b",
+                          r"|ave[tț]i|c[aâ]t\s+cost[aă]|m[aâ]ine|ast[aă]zi|programare|pentru|trebuie|nu\s+pot"
+                          r"|[iî]mi\s+da[iț]?|te\s+rog|v[aă]\s+rog|po[tț]i|noroc)\b",   # 2 Dec: g …952
                           re.IGNORECASE)
 _EN_WORDS_RE = re.compile(r"\b(?:the|you|your|book|booked|confirm|drop-off|shall|between|please|we|our|and|is|for)\b",
                           re.IGNORECASE)
-_LANG_NAMES = {"ro": "Romanian", "ru": "Russian", "lt": "Lithuanian"}
+_LANG_NAMES = {"ro": "Romanian", "ru": "Russian", "lt": "Lithuanian", "pl": "Polish"}   # pl: 2 Dec 2026
+# [2 Dec 2026] a Polish customer asked for a person and got English (g …810). Polish letters or plain Polish words.
+_PL_PLAIN_RE = re.compile(r"[ąęłńśźż]|\b(?:dzie[nń]\s+dobry|prosz[eę]|samoch[oó]d|chcia[lł]bym|dzi[eę]kuj[eę]"
+                          r"|czy\s+(?:jest|mo[zż]na|mog[eę])|mo[zż]e\s+pan)\b", re.IGNORECASE)
+# [2 Dec 2026] h …422 30 Nov: "The team will reply here 👍 </passthrough>" reached the customer. No customer reply
+# ever needs a tag like this.
+_STRAY_TAG_RE = re.compile(r"</?\s*(?:passthrough|thinking|thoughts?|answer|reply|response|output|message|final"
+                           r"|assistant|user|system|customer)\b[^<>\n]{0,40}>", re.IGNORECASE)
+STRAY_TAG_FIX = os.environ.get("STRAY_TAG_FIX", "1") != "0"
+
+
+def strip_stray_tags(user: str, answer: str) -> str:
+    """Last words before the reply goes: drop tags like </passthrough>, and the prompt's own example reg
+    (161D22222) the customer never typed (g …236 1 Dec: "Volvo S60 (161D22222)" read back)."""
+    if not STRAY_TAG_FIX or not answer:
+        return answer
+    try:
+        t = _STRAY_TAG_RE.sub("", answer)
+        for r in PROMPT_EXAMPLE_REGS:
+            if r in t and example_reg_not_given(user, r):
+                t = re.sub(r"\s*\(\s*" + r + r"\s*\)|\b" + r + r"\b", "", t)
+                log.warning("Reply to %s carried the example reg %s - taken out", user, r)
+        if t != answer:
+            t = re.sub(r"[ \t]{2,}", " ", t).strip()
+            log.warning("Reply to %s had a stray tag/example reg - cleaned", user)
+        return t
+    except Exception:
+        log.exception("strip_stray_tags failed")
+        return answer
 
 
 def _lang_of(text: str) -> str:
@@ -13413,6 +13477,8 @@ def _lang_of(text: str) -> str:
     code = _guess_lang_code(text)
     if code == "en" and _RO_PLAIN_RE.search(text):
         code = "ro"
+    if code == "en" and _PL_PLAIN_RE.search(text):
+        code = "pl"
     return code
 
 
@@ -13425,6 +13491,8 @@ def _chat_lang(user: str) -> str:
             return "en"
         if recent and len(_EN_WORDS_RE.findall(recent[0])) >= 3 and _lang_of(recent[0]) == "en":
             return "en"     # their newest message is plainly English - they switched
+        if recent and _lang_of(recent[0]) == cust and len(re.findall(r"[^\W\d_]{2,}", recent[0])) >= 4:
+            return cust     # [2 Dec 2026] their newest message is plainly in it
         with closing(db()) as conn:
             bot = conn.execute("SELECT content FROM messages WHERE wa_user = ? AND role = 'assistant'"
                                " AND ts >= ? ORDER BY id DESC LIMIT 3", (user, time.time() - 18 * 3600)).fetchall()
@@ -13993,7 +14061,11 @@ def _finish_reply(user: str, answer: str) -> str:
         answer = plain_job_words(answer, user)   # last: no internal booking words (1 Oct 2026)
     if not is_owner and answer != BLANK_REPLY_FALLBACK:
         answer = no_repeat_wording(user, answer)       # [24 Nov 2026] (a) + (d)
+        if not answer:
+            return ""                                  # [2 Dec 2026] third short line: nothing sent or stored
         answer = match_reply_language(user, answer)    # [24 Nov 2026] (c)
+    if not is_owner:
+        answer = strip_stray_tags(user, answer)        # [2 Dec 2026]
     answer = localize_dates(answer)   # [thu29 item 8]
     save_message(user, "assistant", answer)
     return answer
@@ -15663,6 +15735,47 @@ _STAFF_SENT_FILE_RE = re.compile(r"^\[colleague sent (?:a photo|a document|somet
 # this customer's car was booked in (a visit) says the job is done.
 
 
+READY_LATER_CHECK = os.environ.get("READY_LATER_CHECK", "1") != "0"
+
+
+def ready_but_still_booked(digits: str, content: str) -> None:
+    """A colleague just told this customer their car is ready, and the diary still holds a LATER day for them
+    (same car, or no reg on the row): tell the team once per row, so a leftover does not block a slot or get a
+    reminder. Nothing is removed - it may be a second visit."""
+    try:
+        if not READY_LATER_CHECK or len(digits or "") < 9 or not _is_staff_ready(content or ""):
+            return
+        today = now_local().date()
+        with closing(db()) as conn:
+            rows = conn.execute(
+                "SELECT id, date, name, car, reg FROM bookings WHERE date > ? AND date <= ?"
+                " AND REPLACE(REPLACE(COALESCE(phone,''),' ',''),'+','') LIKE ? ORDER BY date",
+                (today.isoformat(), (today + timedelta(days=60)).isoformat(), "%" + digits[-9:])).fetchall()
+        if not rows:
+            return
+        m = _JOB_REG_RE.search(content or "")
+        said_reg = clean_reg(m.group(1)) if m else ""
+        for bid, d, name, car, reg in rows:
+            rr = clean_reg(reg or "")
+            if said_reg and rr and rr != said_reg:
+                continue          # another car of theirs
+            key = f"readylater-{bid}"
+            if seen_before(key):
+                continue
+            already_seen(key)
+            try:
+                when = date.fromisoformat(d).strftime("%a %d %b")
+            except ValueError:
+                when = d
+            send_telegram("📅 Car marked READY, but still booked for a later day\n"
+                          f"{name or 'no name'} {clean_car(car) or ''} ({rr or 'no reg'}) +{digits} is in the diary "
+                          f"for {when}. If that booking was for the job just finished, remove it; if it is another "
+                          "visit, ignore this.")
+            log.info("Ready message for %s while booking %s (%s) is still in the diary - team told", digits, bid, d)
+    except Exception:
+        log.exception("ready_but_still_booked failed for %s", digits)
+
+
 def job_done_since(phone: str, made_ts: float) -> str:
     """'Mon 16 Nov' when, after the booking was made (and not the same day), a colleague sent this customer a
     photo/document or a ready message - else ''. Same-day files are the booking chat itself (quotes, part photos)."""
@@ -15678,15 +15791,15 @@ def job_done_since(phone: str, made_ts: float) -> str:
                 "SELECT date FROM bookings WHERE date >= ? AND date <= ?"
                 " AND REPLACE(REPLACE(COALESCE(phone,''),' ',''),'+','') LIKE ?",
                 (start.date().isoformat(), today, "%" + digits[-9:])).fetchall()}
-            if not visits:
-                return ""
             rows = conn.execute(
                 "SELECT content, ts FROM messages WHERE role = 'staff' AND ts >= ? AND wa_user LIKE ? ORDER BY ts",
                 (start.timestamp(), "%" + digits[-9:])).fetchall()
         for content, ts in rows:
             c = content or ""
             day = datetime.fromtimestamp(ts, ZoneInfo("Europe/Dublin"))
-            if day.date().isoformat() in visits and (_STAFF_SENT_FILE_RE.search(c) or _is_staff_ready(c)):
+            # [2 Dec 2026] a 'ready' message counts on ANY day (h …666: done 27 Nov, booked 25 Nov, reminded for
+            # 1 Dec); a photo/document only on a booked day (same-chat quotes and part photos are not a finished job)
+            if _is_staff_ready(c) or (day.date().isoformat() in visits and _STAFF_SENT_FILE_RE.search(c)):
                 return day.strftime("%a %d %b")
         return ""
     except Exception:
@@ -27379,6 +27492,8 @@ async def receive(request: Request, background: BackgroundTasks):
                                 already_seen("echo-" + eid)
                             except Exception:
                                 log.exception("Could not record echo %s as seen", eid)
+                        # [2 Dec 2026] 'your car is ready' while a later day is still booked -> the team is told
+                        background.add_task(ready_but_still_booked, digits, content)
                         try:
                             body = staff_echo_words(echo)
                         except Exception:
