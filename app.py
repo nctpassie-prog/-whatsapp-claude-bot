@@ -13479,6 +13479,9 @@ def _lang_of(text: str) -> str:
         code = "ro"
     if code == "en" and _PL_PLAIN_RE.search(text):
         code = "pl"
+    # review 2 Dec: Polish with only ą/ę read as Lithuanian ("Mam problem z lampą") - no Lithuanian-only letter
+    if code == "lt" and not re.search(r"[čėįšųūž]", text, re.IGNORECASE) and _PL_PLAIN_RE.search(text):
+        code = "pl"
     return code
 
 
