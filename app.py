@@ -13446,8 +13446,9 @@ _PL_PLAIN_RE = re.compile(r"[ąęłńśźż]|\b(?:dzie[nń]\s+dobry|prosz[eę]|s
                           r"|czy\s+(?:jest|mo[zż]na|mog[eę])|mo[zż]e\s+pan)\b", re.IGNORECASE)
 # [2 Dec 2026] h …422 30 Nov: "The team will reply here 👍 </passthrough>" reached the customer. No customer reply
 # ever needs a tag like this.
-_STRAY_TAG_RE = re.compile(r"</?\s*(?:passthrough|thinking|thoughts?|answer|reply|response|output|message|final"
-                           r"|assistant|user|system|customer)\b[^<>\n]{0,40}>", re.IGNORECASE)
+_STRAY_TAG_RE = re.compile(r"<{1,3}\s*/?\s*(?:passthrough|thinking|thoughts?|answer|reply|response|output|message|final"
+                           r"|assistant|user|system|customer)\b[^<>\n]{0,40}>{1,3}", re.IGNORECASE)
+_EMPTY_MARKER_RE = re.compile(r"[ \t]*<{2,3}\s*>{2,3}")
 STRAY_TAG_FIX = os.environ.get("STRAY_TAG_FIX", "1") != "0"
 
 
@@ -13457,7 +13458,7 @@ def strip_stray_tags(user: str, answer: str) -> str:
     if not STRAY_TAG_FIX or not answer:
         return answer
     try:
-        t = _STRAY_TAG_RE.sub("", answer)
+        t = _EMPTY_MARKER_RE.sub("", _STRAY_TAG_RE.sub("", answer))
         for r in PROMPT_EXAMPLE_REGS:
             if r in t and example_reg_not_given(user, r):
                 t = re.sub(r"\s*\(\s*" + r + r"\s*\)|\b" + r + r"\b", "", t)
