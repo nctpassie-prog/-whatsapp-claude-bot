@@ -13319,7 +13319,15 @@ def after_new_booking(user: str, booking: dict, source: str, regcheck: bool = Tr
 NO_REPEAT_HANDOVER = os.environ.get("NO_REPEAT_HANDOVER", "1") != "0"
 _HANDOVER_SAID_RE = re.compile(
     r"\b(?:I(?:'|’)?ve|I\s+have|I(?:'|’)?ll|I\s+will|we(?:'|’)?ve|we\s+have)\s+(?:(?:just|also|already)\s+)?(?:pass(?:ed)?|forward(?:ed)?"
-    r"|flag(?:ged)?|sen[dt])\b[^.!?\n]{0,80}\b(?:team|colleagues?|manager|owner)\b", re.IGNORECASE)
+    r"|flag(?:ged)?|sen[dt])\b[^.!?\n]{0,80}\b(?:team|colleagues?|manager|owner)\b"
+    # 3 Dec 2026: "the team will contact you here" / "a colleague will get back to you" said the same thing
+    r"|\b(?:the\s+team|a\s+colleague|our\s+team)\s+will\s+(?:\w+\s+)?(?:reply|contact|get\s+back|be\s+in\s+touch"
+    r"|answer|respond|let\s+you\s+know)\b", re.IGNORECASE)
+# 3 Dec 2026: an apology in front of the short line is no answer either ("I am so sorry for the delay ... The team
+# will reply here 👍" x3 to g …829) - as long as it asks nothing
+_EMPATHY_LEAD_RE = re.compile(r"(?:(?:i(?:'|’)?m|i\s+am|we(?:'|’)?re|we\s+are)\s+(?:so\s+|really\s+|very\s+|truly\s+)?sorry"
+                              r"|(?:so\s+)?sorry|(?:i\s+)?(?:sincerely\s+)?apologi[sz]e|i\s+(?:completely\s+|totally\s+)?"
+                              r"understand|i\s+hear\s+you)\b[^?]{0,220}", re.IGNORECASE)
 _HANDOVER_AGAIN_RE = re.compile(
     r"(\b(?:pass(?:ed)?|forward(?:ed)?|flag(?:ged)?|sen[dt])\b[^.!?\n]{0,80}?\b(?:team|colleagues?|manager|owner))"
     r"\s+again\b", re.IGNORECASE)
@@ -13361,15 +13369,28 @@ REPEAT_SILENCE = os.environ.get("REPEAT_SILENCE", "1") != "0"
 
 
 def _last_bot_was_short_handover(user: str) -> bool:
-    """The newest bot/colleague message in this chat (12 h) is the bot's own short 'the team will reply here'."""
+    """Nobody has written since the bot already said 'the team will reply' TWICE in a row (any wording), or its
+    newest message is the short line itself (3 Dec 2026: g …829 got five differently worded ones)."""
     try:
         with closing(db()) as conn:
-            row = conn.execute("SELECT role, content FROM messages WHERE wa_user = ? AND ts >= ?"
-                               " AND role IN ('assistant', 'staff') ORDER BY id DESC LIMIT 1",
-                               (user, time.time() - 12 * 3600)).fetchone()
-        return bool(row) and row[0] == "assistant" and (row[1] or "").strip() in HANDOVER_SHORT.values()
+            rows = conn.execute("SELECT role, content FROM messages WHERE wa_user = ? AND ts >= ?"
+                                " AND role IN ('assistant', 'staff') ORDER BY id DESC LIMIT 6",
+                                (user, time.time() - 12 * 3600)).fetchall()
     except Exception:
         return False
+    n = 0
+    for i, (role, content) in enumerate(rows):
+        last = (content or "").strip()
+        if role != "assistant":
+            break
+        if i == 0 and last in HANDOVER_SHORT.values():
+            return True
+        if last in HANDOVER_SHORT.values() or (len(last) <= 260 and "?" not in last
+                                                and _HANDOVER_SAID_RE.search(last)):
+            n += 1
+            continue
+        break
+    return n >= 2
 
 
 def no_repeat_wording(user: str, answer: str) -> str:
@@ -13414,7 +13435,8 @@ def no_repeat_wording(user: str, answer: str) -> str:
             t2 = "".join(out).strip()
             _lead = t2[:-len(short)].strip() if t2.endswith(short) else None
             if t2 and REPEAT_SILENCE and _lead is not None and (not _lead or re.fullmatch(
-                    r"(?:hi|hello|hey|good\s+(?:morning|afternoon|evening))\b[^.!?]{0,30}[,!—–-]?", _lead, re.IGNORECASE)) \
+                    r"(?:hi|hello|hey|good\s+(?:morning|afternoon|evening))\b[^.!?]{0,30}[,!—–-]?", _lead, re.IGNORECASE)
+                    or _EMPATHY_LEAD_RE.fullmatch(_lead)) \
                     and _last_bot_was_short_handover(user):
                 # [2 Dec 2026] h …517 1 Dec: "The team will reply here 👍" three times while he stood outside
                 log.info("Third 'passed to the team' for %s - nothing sent, the alert stands", user)
@@ -13506,7 +13528,39 @@ def _chat_lang(user: str) -> str:
         return "en"
 
 
+def _non_latin_share(text: str) -> float:
+    letters = [c for c in (text or "") if c.isalpha()]
+    return (sum(1 for c in letters if ord(c) > 0x24F) / len(letters)) if letters else 0.0
+
+
+def english_back(user: str, answer: str) -> str:
+    """The reply is mostly another script (Arabic, Cyrillic, ...) but the customer's newest message is plainly
+    English: translate it back to English. Anything else: the answer unchanged."""
+    if not REPLY_LANG_FIX or not answer or _non_latin_share(answer) < 0.4:
+        return answer
+    try:
+        recent = _recent_customer_messages(user, limit=1)
+        newest = recent[0] if recent else ""
+        if not (newest and len(_EN_WORDS_RE.findall(newest)) >= 3 and _non_latin_share(newest) < 0.5):
+            return answer
+        out = _call_claude([{"role": "user", "content": answer}],
+                           "Translate this WhatsApp message from a car workshop into English. Keep every number, "
+                           "date, registration, price, name, address, link and emoji exactly as written. Reply with "
+                           "ONLY the translated message - nothing else.", user)
+        out = strip_markup_debris(strip_marker_leftovers(out or "")).strip()
+        nums = set(re.findall(r"\d+", answer))
+        if out and _non_latin_share(out) < 0.1 and nums <= set(re.findall(r"\d+", out)) and "<<<" not in out:
+            log.warning("Reply for %s was in another script to an English customer - translated to English", user)
+            return out
+        log.warning("English translation for %s did not pass the checks - kept", user)
+    except Exception:
+        log.exception("english_back failed for %s", user)
+    return answer
+
+
 def match_reply_language(user: str, answer: str) -> str:
+    if REPLY_LANG_FIX and answer and _non_latin_share(answer) >= 0.4:
+        return english_back(user, answer)
     if not REPLY_LANG_FIX or not answer or len(_EN_WORDS_RE.findall(answer)) < 4 or _lang_of(answer) != "en":
         return answer
     code = _chat_lang(user)
