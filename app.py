@@ -4917,6 +4917,10 @@ def is_diagnostic_job(need: str) -> bool:
 # the 4-week horizon); when a day's hard quota is used, offer the nearest day
 # that still has hard space.
 HARD_JOBS_PER_DAY = int(os.environ.get("HARD_JOBS_PER_DAY", "4"))
+# [owner 3 Dec 2026] "make 6 weeks for garage" (was 4 weeks since 27 Aug): how far ahead chat AND phone can book.
+# BOOK_AHEAD_DAYS=28 undoes.
+BOOK_AHEAD_DAYS = max(7, min(120, int(os.environ.get("BOOK_AHEAD_DAYS", "42") or 42)))
+BOOK_AHEAD_WORDS = f"{BOOK_AHEAD_DAYS // 7} weeks" if BOOK_AHEAD_DAYS % 7 == 0 else f"{BOOK_AHEAD_DAYS} days"
 # A hard job only books onto a day that still has this many free slots — a
 # nearly-full day keeps its tail for easy service work.
 HARD_NEEDS_FREE_SLOTS = int(os.environ.get("HARD_NEEDS_FREE_SLOTS", "4"))
@@ -5621,7 +5625,7 @@ def next_day_for_job(need: str, not_before: str = "") -> str:
     except ValueError:
         starts = [today]
     for start in starts:
-        for i in range(1, 29):
+        for i in range(1, BOOK_AHEAD_DAYS + 1):
             d = start + timedelta(days=i)
             if day_capacity(d) == 0:
                 continue
@@ -5960,7 +5964,7 @@ def nearest_job_days_note() -> str:
 
 
 def availability_block() -> str:
-    """Real-time availability for the next 4 weeks, to inject into the prompt."""
+    """Real-time availability for the next BOOK_AHEAD_DAYS (6 weeks), to inject into the prompt."""
     today = now_local().date()
     with closing(db()) as conn:
         rows = conn.execute(
@@ -5980,7 +5984,7 @@ def availability_block() -> str:
     start = max(today, opens) if opens else today
     lines = []
     nearest_service = None   # fix 4 (30 Sep 2026): from tomorrow, Saturdays included
-    for i in range(28):
+    for i in range(BOOK_AHEAD_DAYS):
         d = start + timedelta(days=i)
         cap = day_capacity(d)
         hol = bank_holiday_name(d)
@@ -6040,7 +6044,7 @@ def availability_block() -> str:
     opening_note += services_week_note(today)    # 19 Oct 2026: services-only days before BOOKINGS_FROM
     return (today_line + opening_note +
         "\n\nBOOKING AVAILABILITY — capacity is 10 jobs Mon-Fri. ANY job can be booked on "
-        "ANY open day in this list, up to 4 weeks ahead, within TWO LIMITS. (1) "
+        f"ANY open day in this list, up to {BOOK_AHEAD_WORDS} ahead, within TWO LIMITS. (1) "
         f"{SERVICE_SPACES_PER_DAY} PLACES EVERY WEEKDAY ARE KEPT FOR GENERAL SERVICES: a job "
         "that is not a general service — repairs, NCT work, a pre-NCT check on its own, "
         "diagnostics, brakes, tyres, anything else — can only have the places the list shows "
@@ -6061,14 +6065,14 @@ def availability_block() -> str:
         "up to 4 cars (no repairs); closed Sundays and bank holidays - a bank holiday is "
         "marked CLOSED in the list: never offer it, and if asked say we're closed that day "
         "for the bank holiday. Slots already booked are counted. "
-        "Next 4 weeks:\n" + "\n".join(lines) +
+        f"Next {BOOK_AHEAD_WORDS}:\n" + "\n".join(lines) +
         (f"\nNEAREST DAY FOR A PLAIN GENERAL SERVICE (a service with no other work): "
          f"{nearest_service.strftime('%a %d %b')}"
          + (" - a Saturday: offer it FIRST, then the nearest weekday if they prefer one"
             if nearest_service.weekday() == 5 else " - offer it first")
          if nearest_service else "") +
         nearest_job_days_note() +
-        bank_holidays_note(start + timedelta(days=28), start + timedelta(days=393)) +
+        bank_holidays_note(start + timedelta(days=BOOK_AHEAD_DAYS), start + timedelta(days=393)) +
         "\n\nNever tell a customer a day is full when the list shows space for their kind "
         "of job, and never invent availability beyond this list — for dates past the list, "
         "an easy job can still be booked (never on a Sunday or a bank holiday); for hard jobs offer the latest listed day "
@@ -20048,13 +20052,13 @@ def _owner_next_free_day(need: str, after: str = "") -> str:
     except ValueError:
         starts = [today]
     for start in starts:
-        for i in range(1, 29):
+        for i in range(1, BOOK_AHEAD_DAYS + 1):
             d = start + timedelta(days=i)
             iso = d.isoformat()
             if day_capacity(d) == 0 or before_open_date(iso) or day_is_full(iso, need):
                 continue
             return d.strftime("%A %d %B")
-    return "none in the next four weeks — ask the team"
+    return f"none in the next {BOOK_AHEAD_WORDS} — ask the team"
 
 
 def _owner_reminder_note(iso: str, user: str = "", slack_min: float = 0, when: str = "") -> str:
@@ -26862,7 +26866,7 @@ def _voice_availability() -> str:
     opens = bookings_open_from()
     start = max(today, opens) if opens else today
     out = []
-    for i in range(28):
+    for i in range(BOOK_AHEAD_DAYS):
         d = start + timedelta(days=i)
         cap = day_capacity(d)
         if cap == 0:
@@ -26953,12 +26957,12 @@ async def retell_function(request: Request):
         today = now_local().date()
         return {"today": f"{today.strftime('%A %d %B %Y')}",
                 "open_days": _voice_availability(),
-                "closed_days": closed_days_list(today, 28),
+                "closed_days": closed_days_list(today, BOOK_AHEAD_DAYS),
                 "note": ("Drop-off is mornings 9 to 11am. Closed Sundays and bank "
                          "holidays - a bank holiday is in closed_days: never offer it, and "
                          "if the caller asks for it say we're closed that day for the bank "
                          "holiday. Monday to "
-                         "Friday ANY job can book any open day up to 4 weeks ahead, but "
+                         f"Friday ANY job can book any open day up to {BOOK_AHEAD_WORDS} ahead, but "
                          "places are kept for general services: a general service (also "
                          "with a pre-NCT check, a small symptom or other work added on) "
                          "can use any of slots_for_general_service; every other job - NCT "
