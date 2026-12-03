@@ -13326,8 +13326,8 @@ _HANDOVER_SAID_RE = re.compile(
 # 3 Dec 2026: an apology in front of the short line is no answer either ("I am so sorry for the delay ... The team
 # will reply here 👍" x3 to g …829) - as long as it asks nothing
 _EMPATHY_LEAD_RE = re.compile(r"(?:(?:i(?:'|’)?m|i\s+am|we(?:'|’)?re|we\s+are)\s+(?:so\s+|really\s+|very\s+|truly\s+)?sorry"
-                              r"|(?:so\s+)?sorry|(?:i\s+)?(?:sincerely\s+)?apologi[sz]e|i\s+(?:completely\s+|totally\s+)?"
-                              r"understand|i\s+hear\s+you)\b[^?]{0,220}", re.IGNORECASE)
+                              r"|(?:so\s+)?sorry|(?:i\s+)?(?:sincerely\s+)?apologi[sz]e)"
+                              r"(?:\s+(?:again\s+)?(?:for|about)\s+[^.!?\d€:;]{1,90})?\s*[.!,—–-]?", re.IGNORECASE)
 _HANDOVER_AGAIN_RE = re.compile(
     r"(\b(?:pass(?:ed)?|forward(?:ed)?|flag(?:ged)?|sen[dt])\b[^.!?\n]{0,80}?\b(?:team|colleagues?|manager|owner))"
     r"\s+again\b", re.IGNORECASE)
@@ -13421,7 +13421,7 @@ def no_repeat_wording(user: str, answer: str) -> str:
             parts = _SENT_SPLIT_RE.split(t)
             out, done = [], False
             for i, x in enumerate(parts):
-                if i % 2 == 0 and _HANDOVER_SAID_RE.search(x):
+                if i % 2 == 0 and _HANDOVER_SAID_RE.search(x) and len(x) <= 160 and not re.search(r"[\d€]", x):
                     if not done:
                         # keep a greeting in front of it ("Good morning, Charlie! I've passed ...")
                         g = re.match(r"^((?:hi|hello|hey|good\s+(?:morning|afternoon|evening))\b[^.!?—–-]{0,30}[,!—–-]\s*)",
@@ -13539,10 +13539,12 @@ def english_back(user: str, answer: str) -> str:
     if not REPLY_LANG_FIX or not answer or _non_latin_share(answer) < 0.4:
         return answer
     try:
-        recent = _recent_customer_messages(user, limit=1)
+        recent = _recent_customer_messages(user, limit=2)
         newest = recent[0] if recent else ""
         if not (newest and len(_EN_WORDS_RE.findall(newest)) >= 3 and _non_latin_share(newest) < 0.5):
             return answer
+        if len(recent) > 1 and _non_latin_share(recent[1]) >= 0.5:
+            return answer      # their message before was in their own script - a stray English line
         out = _call_claude([{"role": "user", "content": answer}],
                            "Translate this WhatsApp message from a car workshop into English. Keep every number, "
                            "date, registration, price, name, address, link and emoji exactly as written. Reply with "
