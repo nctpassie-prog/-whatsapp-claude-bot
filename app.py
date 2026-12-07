@@ -10585,6 +10585,7 @@ def customer_context(user: str) -> str:
     name = (cust[0] if cust else "") or ""
     reg = (cust[1] if cust else "") or ""
     past = []
+    upcoming = []   # [7 Dec 2026] days they ALREADY hold (today or later) - Abdi …133
     cars = {}   # [fix3 ISSUE 3] each reg in their bookings (newest first) -> the newest car name booked with it
     today = now_local().date()
     for d, car, r, need, phone in rows:
@@ -10602,6 +10603,12 @@ def customer_context(user: str) -> str:
             except Exception:
                 pass
             past.append(f"{d}{ago}: {' '.join(x for x in (car, r) if x)} - {need}".strip())
+            try:
+                bd = datetime.strptime(d, "%Y-%m-%d").date()
+                if bd >= today and tail and pdigits.endswith(tail):
+                    upcoming.append(f"{bd.strftime('%A %d %B')}: {' '.join(x for x in (car, r) if x)} - {need}".strip())
+            except Exception:
+                pass
     if not (name or reg or past):
         return ""  # brand new customer, nothing to add
     out = ["\n\nWHAT WE ALREADY KNOW ABOUT THIS CUSTOMER (internal — use it naturally, "
@@ -10616,6 +10623,15 @@ def customer_context(user: str) -> str:
     if len(regs) > 1:
         out.append("- More than one car on file: " + ", ".join(
             f"{cars[x]} ({x})" if cars.get(x) else x for x in regs[:4]))
+    if upcoming:
+        # [7 Dec 2026] Abdi …133 was booked by phone for Tue 8 Dec, asked on WhatsApp "can I book for tomorrow"
+        # and was told 8 Dec was FULLY BOOKED and offered 9 Dec - his own booking was what filled the day.
+        out.append("- ALREADY BOOKED IN (in our diary now): " + "; ".join(list(reversed(upcoming))[:4]))
+        out.append("OWN BOOKING RULE (important): if they ask to book the SAME car for the SAME job on a day "
+                   "they are ALREADY booked on ('book me for tomorrow', 'can I come Tuesday'), tell them they are "
+                   "ALREADY booked in that day (drop-off between 9 and 11am) - never say that day is full or fully "
+                   "booked, and never push them to another day. A different car, a different job, or a clear wish "
+                   "to MOVE to another day is a normal new request.")
     if past:
         out.append("- Previous bookings with us:")
         out += [f"  * {p}" for p in past[:6]]
