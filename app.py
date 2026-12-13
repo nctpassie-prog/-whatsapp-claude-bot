@@ -5856,6 +5856,11 @@ def before_open_date(date_str: str) -> bool:
     opens = bookings_open_from()
     if not opens:
         return False
+    # [13 Dec 2026, owner: 161MH2749] An opening day already in the PAST means we are open:
+    # never "fully booked until <a past day>" (a wrong-year date fell before an old
+    # BOOKINGS_FROM). Past dates are refused by save_booking as before.
+    if opens <= now_local().date():
+        return False
     try:
         return datetime.strptime(date_str, "%Y-%m-%d").date() < opens
     except Exception:
