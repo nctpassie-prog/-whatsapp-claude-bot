@@ -4938,6 +4938,26 @@ def is_diagnostic_job(need: str) -> bool:
 # the 4-week horizon); when a day's hard quota is used, offer the nearest day
 # that still has hard space.
 HARD_JOBS_PER_DAY = int(os.environ.get("HARD_JOBS_PER_DAY", "4"))
+# [owner 13 Dec 2026] Christmas: "do not take hard jobs through Christmas and New Year, only easy
+# jobs; after New Year book normally". No hard job is booked on a day before HARD_JOBS_FROM
+# (bank holidays stay shut as always). HARD_JOBS_FROM= (empty) undoes.
+HARD_JOBS_FROM = os.environ.get("HARD_JOBS_FROM", "2027-01-04").strip()
+
+
+# The owner's own bookings (Telegram "book") are never held back by the Christmas rule.
+_XMAS_OWNER: "contextvars.ContextVar[bool]" = contextvars.ContextVar("xmas_owner", default=False)
+
+
+def hard_jobs_paused(d) -> bool:
+    """True for a day before HARD_JOBS_FROM: no hard job goes on it."""
+    if _XMAS_OWNER.get():
+        return False
+    try:
+        if isinstance(d, str):
+            d = datetime.strptime(d.strip()[:10], "%Y-%m-%d").date()
+        return bool(HARD_JOBS_FROM) and d < datetime.strptime(HARD_JOBS_FROM, "%Y-%m-%d").date()
+    except (TypeError, ValueError, AttributeError):
+        return False
 # [owner 3 Dec 2026] "make 6 weeks for garage" (was 4 weeks since 27 Aug): how far ahead chat AND phone can book.
 # BOOK_AHEAD_DAYS=28 undoes.
 BOOK_AHEAD_DAYS = max(7, min(120, int(os.environ.get("BOOK_AHEAD_DAYS", "42") or 42)))
@@ -5491,6 +5511,11 @@ def day_full_reason(date_str: str, need: str = "") -> str:
     cap = day_capacity(d)
     if n >= cap:
         return "capacity"
+    # [owner 13 Dec 2026] Christmas: no hard jobs before HARD_JOBS_FROM - "hard" sends every gate to
+    # the honest "fully booked for this kind of work" line and next_day_for_job to 4 January.
+    if (need and hard_jobs_paused(d) and is_hard_job(need)
+            and not service_quick_look(need)):
+        return "hard"
     # 19 Oct 2026: before BOOKINGS_FROM, from BOOKINGS_FROM_SERVICES, general services only (as a Saturday).
     if services_only_window(d):
         return "hard" if (need and not saturday_service_only(need)) else ""
@@ -5977,7 +6002,14 @@ def nearest_job_days_note() -> str:
     try:
         hard = next_day_for_job("diagnostics")
         other = next_day_for_job("brake pads")
-        return ("\nNEAREST DAY FOR A HARD JOB (diagnostics, injectors, a fuel or oil leak, smoke, turbo, clutch, "
+        xmas = ""
+        if hard_jobs_paused(now_local().date()):
+            xmas = ("\nCHRISTMAS RULE (owner): until New Year we book ONLY easy jobs (services, brakes, tyres, "
+                    "bulbs, NCT repairs and other small jobs). HARD jobs are booked from "
+                    + datetime.strptime(HARD_JOBS_FROM, "%Y-%m-%d").strftime("%A %d %B %Y")
+                    + " onwards - say we are very busy over Christmas and offer that day or later. "
+                      "Bank holidays (Christmas Day, St Stephen's Day, New Year's Day) are CLOSED.")
+        return (xmas + "\nNEAREST DAY FOR A HARD JOB (diagnostics, injectors, a fuel or oil leak, smoke, turbo, clutch, "
                 f"engine, gearbox, electrical faults, suspension, wheel bearings): {hard}. "
                 f"NEAREST DAY FOR ANY OTHER JOB THAT IS NOT A SERVICE: {other}. For those jobs NEVER offer, suggest "
                 "or call 'the earliest' any day before these - not 'tomorrow', not 'Monday' - even when the customer "
@@ -6032,6 +6064,8 @@ def availability_block() -> str:
         # The places for jobs that are not a service (6 Oct 2026: 4 kept for services).
         other_left = min(left, max(0, cap - max(0, SERVICE_SPACES_PER_DAY) - other.get(iso, 0)))
         hard_left = min(hard_left, other_left)
+        if hard_jobs_paused(d):
+            hard_left = 0   # [owner 13 Dec 2026] Christmas: no hard jobs before HARD_JOBS_FROM
         if left == 0:
             lines.append(f"{d.strftime('%a %d %b')}: FULL")
         elif d.weekday() == 5:
@@ -20543,12 +20577,20 @@ def _owner_carry_out(row: dict, no_msg: bool, done: dict) -> tuple:
         return status, f"❌ {why} {nothing}"
     if row["kind"] == "book":
         fields = json.loads(row["booking_json"] or "{}")
-        gate = owner_booking_gate(dict(fields))
+        _xt = _XMAS_OWNER.set(True)   # [owner 13 Dec 2026] the Christmas rule is for customers
+        try:
+            gate = owner_booking_gate(dict(fields))
+        finally:
+            _XMAS_OWNER.reset(_xt)
         if gate:
             return "failed", f"❌ Not booked: {gate} Nothing sent."
         ok = False
         try:
-            ok = save_booking(fields)   # no override: its own last capacity check stands
+            _xt = _XMAS_OWNER.set(True)
+            try:
+                ok = save_booking(fields)   # no override: its own last capacity check stands
+            finally:
+                _XMAS_OWNER.reset(_xt)
         except Exception:
             log.exception("Owner booking: save failed for %s", user)
         if not ok:
@@ -26925,7 +26967,7 @@ def _voice_availability() -> str:
         hard_left = 0 if (_svc_only or left < HARD_NEEDS_FREE_SLOTS) else min(
             other_left, max(0, HARD_JOBS_PER_DAY - hard.get(iso, 0)))
         _fri = d.weekday() == 4 and FRIDAY_SERVICE_NCT_ONLY     # owner 22 Nov: services + NCT repairs only
-        if _fri:
+        if _fri or hard_jobs_paused(d):   # [owner 13 Dec 2026] Christmas: no hard jobs
             hard_left = 0
         _entry = {"date": iso, "day": d.strftime("%A"),
                   # (kept as it was: the Retell dashboard prompt may read it for a service)
