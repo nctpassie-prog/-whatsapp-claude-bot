@@ -4531,6 +4531,27 @@ def booking_year_fix(d, today):
     return d
 
 
+def fix_booking_marker_year(booking: dict) -> None:
+    """[13 Dec 2026, owner: 161MH2749] The model sometimes writes the WRONG YEAR in the
+    booking marker ("Monday 21 December" -> 2025-12-21, "9 January" -> 2026-01-09).
+    save_booking already rolls that forward, but the gates ran on the raw date first:
+    "before opening date" fired and the customer was told "We're fully booked until ..."
+    for a day that had room. Put the real day in the marker BEFORE any gate looks at it.
+    Only a one-year slip is mended; a date still in the past is left for save_booking
+    to refuse and report, as before."""
+    raw = (booking.get("date") or "").strip()
+    try:
+        d = datetime.strptime(raw[:10], "%Y-%m-%d").date()
+        today = now_local().date()
+        fixed = booking_year_fix(d, today)
+    except Exception:
+        return
+    if fixed != d and fixed >= today - timedelta(days=1):
+        log.warning("Booking marker year fixed for %s: %s -> %s",
+                    booking.get("phone") or "", raw, fixed.isoformat())
+        booking["date"] = fixed.isoformat()
+
+
 def _hour_label(h: int) -> str:
     return f"{h % 12 or 12}{'am' if h < 12 else 'pm'}"
 
@@ -13671,6 +13692,7 @@ def _finish_reply(user: str, answer: str) -> str:
                         user, booking.get("reg"), booking.get("car"))
             booking["reg"] = ""
     if booking:
+        fix_booking_marker_year(booking)   # [13 Dec 2026] real year before every gate
         # A re-confirmation of a booking already in the diary sails past every
         # gate — save_booking dedupes it silently and the answer stays intact.
         already_booked = booking_already_in_diary(booking)
