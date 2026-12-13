@@ -4399,6 +4399,17 @@ def _bank_holidays(year: int) -> dict:
             date(year, 12, 25): "Christmas Day",
             date(year, 12, 26): "St Stephen's Day",
         }
+        # [owner 13 Dec 2026] "close 24 and 31 dec": extra whole days shut like a bank holiday.
+        # EXTRA_CLOSED_DAYS="YYYY-MM-DD=Name,..." (empty = none).
+        for _item in os.environ.get(
+                "EXTRA_CLOSED_DAYS", "2026-12-24=Christmas Eve,2026-12-31=New Year's Eve").split(","):
+            try:
+                _ds, _nm = (_item.split("=", 1) + [""])[:2]
+                _dd = date.fromisoformat(_ds.strip())
+                if _dd.year == year:
+                    _BANK_HOLIDAYS[year][_dd] = _nm.strip() or "closed"
+            except ValueError:
+                continue
     return _BANK_HOLIDAYS[year]
 
 
