@@ -1301,6 +1301,31 @@ def _bot_offered_move(user: str, old_date: str = "", new_date: str = "") -> bool
         return False
 
 
+def _fresh_twin_day(reg: str, digits: str, new_date: str, need: str) -> str:
+    """[14 Dec 2026, Imran 191D36816] The ONE other future row of this car + number, saved in the last
+    72 hours for (nearly) the same job: the old day of a move nobody called a move. A colleague's
+    "we can do service this Friday" got saved as Fri 18 Dec, he said no and booked Mon 4 Jan with the
+    bot - and stood in the diary twice. Returns that row's date, or ''."""
+    try:
+        today = now_local().date().isoformat()
+        with closing(db()) as conn:
+            rows = conn.execute(
+                "SELECT date, COALESCE(need,''), COALESCE(created_ts,0) FROM bookings"
+                " WHERE UPPER(TRIM(COALESCE(reg,''))) = ? AND date > ? AND date <> ?"
+                " AND (TRIM(COALESCE(phone,'')) = '' OR REPLACE(REPLACE(COALESCE(phone,''),' ',''),'+','') LIKE ?)",
+                (reg, today, new_date, "%" + digits[-9:])).fetchall()
+        if len(rows) != 1 or float(rows[0][2] or 0) < time.time() - 72 * 3600:
+            return ""
+        a = {w.lower() for w in _JOB_WORD_RE.findall(rows[0][1])}
+        b = {w.lower() for w in _JOB_WORD_RE.findall(need or "")}
+        if not a or not b or len(a & b) / len(a | b) < 0.6:
+            return ""
+        return rows[0][0]
+    except Exception:
+        log.exception("Fresh twin check failed")
+        return ""
+
+
 def auto_cancel_moved_booking(user: str, booking: dict, freed: list = None) -> str:
     """The old day of a chat MOVE, cancelled - or '' (nothing done, the two-bookings check then runs as before).
     `freed`: days this reply's own CANCEL already deleted - then the move is done and nothing more goes."""
@@ -1313,7 +1338,8 @@ def auto_cancel_moved_booking(user: str, booking: dict, freed: list = None) -> s
         if not reg or not new_date or len(digits) < 9:
             return ""
         said_move = any(_MOVE_INTENT_RE.search(m or "") for m in _recent_customer_messages(user, limit=6, hours=6))
-        if not (said_move or _bot_offered_move(user)):
+        twin = "" if said_move else _fresh_twin_day(reg, digits, new_date, (booking or {}).get("need", ""))
+        if not (said_move or twin or _bot_offered_move(user)):
             return ""
         today = now_local().date().isoformat()
         with closing(db()) as conn:
@@ -1324,12 +1350,12 @@ def auto_cancel_moved_booking(user: str, booking: dict, freed: list = None) -> s
         if len(rows) != 1 or not _same_job(rows[0][2], (booking or {}).get("need", "")):
             return ""
         old_id, old_date = rows[0][0], rows[0][1]
-        if not said_move and not _bot_offered_move(user, old_date, new_date):
+        if not said_move and old_date != twin and not _bot_offered_move(user, old_date, new_date):
             return ""      # [19 Nov review] the bot's offer was not this old day -> this new day
         res = cancel_booking(user, {"reg": reg, "date": old_date}, date_strict=True)
         if (res or {}).get("cancelled") != 1:
             return ""
-        send_telegram(f"\U0001f501 Booking moved by the customer: {reg} +{digits}\n"
+        send_telegram(f"\U0001f501 Booking moved" + (" (same job booked again within 3 days)" if twin and old_date == twin else " by the customer") + f": {reg} +{digits}\n"
                       f"Old day {old_date} removed (id {old_id}) - now {new_date}.")
         return old_date
     except Exception:
@@ -13013,6 +13039,12 @@ def guard_day_proposal(user: str, answer: str, need_hint: str = "",
                     # judged against the places kept for services (6 Oct 2026); they
                     # were never a hard job either, so nothing else changes.
                     need = ""
+                    # [14 Dec 2026, Marcus 2012CN1777] ...but the job named earlier in this visit
+                    # (or the bot's own read-back) still counts: "I'll drop the car in tomorrow" got
+                    # "bring it tomorrow, Tue 15 Dec", and one message later "for this kind of work
+                    # the nearest day is Mon 21 Dec" for the same 2 CV boots.
+                    if not need_hint:
+                        need = saturday_need_from_words(user, "", widen=True)
                 elif not counts_as_service(need) and asked_for_service(user):
                     # They asked for a service further back than these last words: the
                     # job is a service (6 Oct 2026).
