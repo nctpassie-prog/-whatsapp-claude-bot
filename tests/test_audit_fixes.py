@@ -132,6 +132,15 @@ class GuardEndToEnd(unittest.TestCase):
         offer = self._offer(thu)
         self.assertEqual(app.guard_day_proposal(user, offer), offer)
 
+    def test_urgent_hard_job_asks_the_team(self):
+        user = "353800000008"
+        thu = _weekday_ahead(3)
+        _say(user, "user", "turbo making noise, need it asap please", 100)
+        out = app.guard_day_proposal(user, self._offer(thu))
+        self.assertIn("nearest free day", out)
+        self.assertIn("asked the team", out)
+        self.assertEqual(len(self.alerts), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

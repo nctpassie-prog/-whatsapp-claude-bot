@@ -13044,6 +13044,15 @@ REPEAT_HANDOVER_MSG = {
 }
 
 
+URGENT_HARD_ASK_TEAM = os.getenv("URGENT_HARD_ASK_TEAM", "1") != "0"
+URGENT_ASK_MSG = {
+    "en": "As it's urgent, I've also asked the team whether they can fit you in sooner — they'll reply here.",
+    "ru": "Так как это срочно, я также спросил команду, смогут ли они принять вас раньше — вам ответят здесь.",
+    "lt": "Kadangi skubu, paklausiau komandos, ar jie galėtų priimti anksčiau — jie atsakys čia.",
+    "ro": "Fiind urgent, am întrebat și echipa dacă vă pot primi mai devreme — vă vor răspunde aici.",
+}
+
+
 def _bot_just_said(user: str, text: str, last_n: int = 3) -> bool:
     """True when one of the bot's last `last_n` messages to this customer is `text` (spacing ignored)."""
     want = " ".join((text or "").split())
@@ -13171,6 +13180,22 @@ def guard_day_proposal(user: str, answer: str, need_hint: str = "",
             log.info("Proposal for %s on %s replaced: %s-full (job=%r, %s)",
                      user, pd, reason, need[:60],
                      "conversational" if conversational else "confirm-format")
+            # [15 Dec 2026, owner: "sometimes staff add hard jobs because they see better the situation in
+            # the garage"] The bot keeps the hard-job rule, but a customer who says it is urgent is not left
+            # with "January": the team is asked now and the customer is told so. URGENT_HARD_ASK_TEAM=0 undoes.
+            if (URGENT_HARD_ASK_TEAM and reason == "hard"
+                    and _WANTS_SOONER_RE.search(_newest_customer_text(user) or "")
+                    and not _bot_just_said(user, answer)):
+                wanted = f"{pd:%A} {pd.day} {pd:%B}"
+                try:
+                    alert_owner(user, "⚡ Urgent hard job - the bot's diary says no",
+                                f"They want it soon ({wanted}) for: {(need or '')[:80]}. The bot offered {alt}. "
+                                f"You can see the garage - can you fit them in sooner?", kind="sooner")
+                    answer = answer + " " + localize_dates(
+                        URGENT_ASK_MSG.get(lang, URGENT_ASK_MSG["en"]), lang)
+                    log.info("Proposal for %s on %s: urgent hard job - team asked", user, pd)
+                except Exception:
+                    log.exception("Urgent hard-job alert failed for %s", user)
             # [15 Dec 2026 audit] the same "no" again = they are pushing back: a person decides, not a loop
             if REPEAT_REFUSAL_HANDOVER and _bot_just_said(user, answer):
                 wanted = f"{pd:%A} {pd.day} {pd:%B}"
