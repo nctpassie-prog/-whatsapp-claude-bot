@@ -1363,6 +1363,32 @@ def auto_cancel_moved_booking(user: str, booking: dict, freed: list = None) -> s
         return ""
 
 
+def voice_twin_cancel(fields: dict) -> str:
+    """[15 Dec 2026, owner "add the same fix to the phone agents"] A phone booking that repeats a
+    same-job row of this car + number saved in the last 72 hours moves it: the old row goes (same
+    rule as the chat, _fresh_twin_day). Returns the removed date, or ''."""
+    if not AUTO_MOVE_CANCEL:
+        return ""
+    try:
+        reg = clean_reg(fields.get("reg", ""))
+        new_date = (fields.get("date") or "").strip()
+        digits = "".join(c for c in str(fields.get("phone") or "") if c.isdigit())
+        if not reg or not new_date or len(digits) < 9:
+            return ""
+        old_date = _fresh_twin_day(reg, digits, new_date, fields.get("need", ""))
+        if not old_date:
+            return ""
+        res = cancel_booking(digits, {"reg": reg, "date": old_date}, date_strict=True)
+        if (res or {}).get("cancelled") != 1:
+            return ""
+        send_telegram(f"\U0001f501 Booking moved (phone, same job booked again within 3 days): {reg} +{digits}\n"
+                      f"Old day {old_date} removed - now {new_date}.")
+        return old_date
+    except Exception:
+        log.exception("Voice twin cancel failed for %s", fields.get("phone"))
+        return ""
+
+
 def cancel_booking(user: str, fields: dict, allow_multiple: bool = False,
                    date_strict: bool = False, exclude_date: str = "") -> dict:
     """Cancel a booking: free the slot and remove the calendar entry.
@@ -5720,6 +5746,15 @@ def next_day_for_job(need: str, not_before: str = "") -> str:
     return "next month — ask the team"
 
 # The honest message when a day's hard-job quota is used up.
+# [15 Dec 2026] PAST_READBACK_GUARD=0 undoes.
+PAST_READBACK_GUARD = os.getenv("PAST_READBACK_GUARD", "1") != "0"
+PAST_READBACK_MSG = {
+    "en": "Sorry — I had an old date there. The nearest free day I have for this is {alt}. Would that suit?",
+    "ru": "Извините, я указал старую дату. Ближайший свободный день для этого — {alt}. Подойдёт?",
+    "lt": "Atsiprašau, nurodžiau seną datą. Artimiausia laisva diena tam — {alt}. Ar tiktų?",
+    "ro": "Ne pare rău — am scris o dată veche. Cea mai apropiată zi liberă pentru asta este {alt}. Vă convine?",
+}
+
 HARD_FULL_MSG = {
     # [4 Nov 2026] no "that day": most had named none (…580 asked "can you fix?", …972, …471, …796)
     "en": "Sorry — for this kind of work, the nearest free day I have is {alt}. 🙏 Would that suit?",
@@ -11033,6 +11068,13 @@ _PROPOSAL_RE = re.compile(
     r"[^\n]{0,80}?\bShall I book you in\b",
     re.IGNORECASE)
 
+# [15 Dec 2026, Paul 151MH4034] "drop-off today between 9 and 11am ... Shall I book you in?" named no date, so the
+# guard never judged it: the customer said yes and heard "nearest free day is Thursday 17 December".
+_PROPOSAL_REL_RE = re.compile(
+    r"(?:\)\s*,\s*(?P<need>[^\n]{3,120}?)\s*,\s*)?drop-?off\s+(?:on\s+)?(?P<rel>today|tomorrow)\b"
+    r"(?![^\n]{0,40}\b(?:" + "|".join(_WEEKDAYS) + r")\b)[^\n]{0,80}?\bShall I book you in\b",
+    re.IGNORECASE)
+
 _DAY_MENTION_RE = re.compile(
     r"\b(?:" + "|".join(_WEEKDAYS) + r")\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?\s+"
     r"(?P<mon>" + "|".join(_MONTHS) + r")\b", re.IGNORECASE)
@@ -13067,6 +13109,70 @@ def _bot_just_said(user: str, text: str, last_n: int = 3) -> bool:
         return False
 
 
+# [15 Dec 2026, Mihai 12CE1130] He asked to "book an NCT appointment", got a pre-NCT check booked, never heard that we
+# are not the NCT centre, then asked if he could show our booking to the Garda and got "don't worry". And the bot
+# promised twice that "Lenka from the office will email your confirmation" (staff: no email is needed).
+# NCT_CENTRE_NOTE=0 undoes.
+NCT_CENTRE_NOTE = os.getenv("NCT_CENTRE_NOTE", "1") != "0"
+_NCT_CONFUSED_RE = re.compile(
+    r"\bgard(?:a|aí|ai|e|ei|ă)\b|\bpoli(?:ce|ți[ae]|tia|cija|ция)\b|полици"
+    r"|\b(?:book|programa|programez|programeze|записать|записаться|užregistruoti)\s+(?:(?:me|mă|ma)\s+)?(?:(?:for\s+|pentru\s+|на\s+)?(?:an?|the|my|un|o)\s+)?nct\b(?![\s-]*(?:fail|repair|check|inspection|prep))",
+    re.IGNORECASE)
+NCT_CENTRE_MSG = {
+    "en": "Just so you know: we're a garage, not the NCT centre. Our booking is a check before your test, not an NCT "
+          "appointment, and it can't be shown to the Gardaí. Your NCT test itself is booked with NCTS at ncts.ie.",
+    "ro": "Ca să știți: noi suntem un service auto, nu centrul NCT. Programarea la noi este o verificare înainte de "
+          "test, nu o programare NCT, și nu poate fi arătată poliției (Garda). Testul NCT se programează la NCTS, pe ncts.ie.",
+    "ru": "Обратите внимание: мы автосервис, а не центр NCT. Запись к нам — это проверка перед тестом, а не запись на "
+          "NCT, и её нельзя показать полиции (Garda). Сам тест NCT бронируется в NCTS на ncts.ie.",
+    "lt": "Kad žinotumėte: mes esame autoservisas, ne NCT centras. Registracija pas mus yra patikra prieš testą, ne NCT "
+          "registracija, ir jos negalima rodyti policijai (Garda). Patį NCT testą užsisakote NCTS svetainėje ncts.ie.",
+}
+_LENKA_CONFIRM_RE = re.compile(
+    r"(?=[^.!?\n]*\b(?:e-?mail|mail|почт\w*|pašt\w*)\b)(?=[^.!?\n]*(?:confirm|подтвержд|patvirtin))[^.!?\n]*Lenka"
+    r"|(?=[^.!?\n]*\b(?:e-?mail|mail|почт\w*|pašt\w*)\b)Lenka[^.!?\n]*(?:confirm|подтвержд|patvirtin)", re.IGNORECASE)
+_NO_EMAIL_CONFIRM_MSG = {
+    "en": "Your booking confirmation is this WhatsApp message — no email is needed.",
+    "ro": "Confirmarea programării este acest mesaj pe WhatsApp — nu este nevoie de email.",
+    "ru": "Подтверждение записи — это сообщение в WhatsApp, письмо по email не нужно.",
+    "lt": "Registracijos patvirtinimas yra ši WhatsApp žinutė — el. laiško nereikia.",
+}
+
+
+def nct_centre_note(user: str, answer: str) -> str:
+    """Adds the 'we are not the NCT centre' line once per chat when the customer mixes our check up with the NCT
+    test or asks about the Gardaí; swaps 'Lenka will email your confirmation' for the truth."""
+    if not NCT_CENTRE_NOTE or not answer:
+        return answer
+    try:
+        lang = _guess_lang_code(answer)
+        head, sep, tail = answer.partition("<<<")
+        if not head.strip() or re.fullmatch(r"\s*\([^)]*\)\s*", head):
+            return answer
+        if _LENKA_CONFIRM_RE.search(head):
+            parts = _CLAIM_SENT_SPLIT_RE.split(head)
+            kept = [p for p in parts if not _LENKA_CONFIRM_RE.search(p or "")]
+            head = re.sub(r"[ \t]{2,}", " ", "".join(kept)).strip()
+            head = (head + " " if head else "") + _NO_EMAIL_CONFIRM_MSG.get(lang, _NO_EMAIL_CONFIRM_MSG["en"])
+            log.info("Lenka email-confirmation promise to %s replaced", user)
+        newest = _newest_customer_text(user) or ""
+        if _NCT_CONFUSED_RE.search(newest) and "ncts.ie" not in head.lower():
+            with closing(db()) as conn:
+                told = conn.execute("SELECT 1 FROM messages WHERE wa_user = ? AND role = 'assistant' AND content LIKE "
+                                    "'%ncts.ie%' LIMIT 1", (user,)).fetchone()
+            if not told:
+                head = re.sub(r"^\s*(?:Don['’]t worry|No worries|Nu vă faceți griji|Nu va faceti griji|Не волнуйтесь)"
+                              r"[,.!—–-]*\s*", "", head, flags=re.IGNORECASE)
+                head = head.rstrip() + "\n\n" + NCT_CENTRE_MSG.get(lang, NCT_CENTRE_MSG["en"])
+                log.info("NCT-centre note added for %s", user)
+        if head == answer.partition("<<<")[0]:
+            return answer
+        return head + (("\n" + sep + tail) if sep else "")
+    except Exception:
+        log.exception("NCT-centre note failed (reply sent unchanged)")
+        return answer
+
+
 def guard_day_proposal(user: str, answer: str, need_hint: str = "",
                        readback_done: bool = False) -> str:
     """If a reply offers a day this job cannot actually have, swap in the honest
@@ -13092,9 +13198,13 @@ def guard_day_proposal(user: str, answer: str, need_hint: str = "",
                 and len({w.lower()[:3] for w in _DAY_WORD_RE.findall(newest)}) <= 1):
             return answer
         prop = _PROPOSAL_RE.search(text)
+        rel = None if prop else _PROPOSAL_REL_RE.search(text)
         if prop:
             days = [(int(prop.group("day")), _MONTHS.index(prop.group("mon").capitalize()),
                      prop, False)]
+        elif rel:
+            _rd = now_local().date() + timedelta(days=1 if rel.group("rel").lower() == "tomorrow" else 0)
+            days = [(_rd.day, _rd.month - 1, rel, False)]
         else:
             # The days the reply OFFERS - a day it turns down is skipped, and
             # dates in the customer's language count (see _offered_days).
@@ -13147,6 +13257,14 @@ def guard_day_proposal(user: str, answer: str, need_hint: str = "",
             # Every day it names, it turns down for the job: judge the first one
             # anyway - the honest message names a day that will take the job.
             pd, need, reason, prop, conversational = skipped
+        # [15 Dec 2026, Proace 212D8875] "drop-off Monday 30 November ... Shall I book you in?" went out on
+        # 15 December (to an out-of-office auto-reply). A read-back of a day already gone names the next day
+        # that takes the job instead.
+        if not conversational and pd < today and PAST_READBACK_GUARD:
+            lang = _guess_lang_code(text)
+            log.info("Read-back for %s named a past day %s - replaced", user, pd)
+            return localize_dates(PAST_READBACK_MSG.get(lang, PAST_READBACK_MSG["en"]).format(
+                alt=next_day_for_job(need)), lang)
         # [15 Dec 2026 audit] a day a colleague agreed in this chat stands - never "fully booked" after it
         if pd >= today and _staff_agreed_day(user, pd.isoformat()):
             log.info("Proposal for %s on %s kept: a colleague agreed that day", user, pd)
@@ -13874,6 +13992,8 @@ def _finish_reply(user: str, answer: str) -> str:
         if shown != answer and guarded == shown:
             _service_readback_shown(user)
         answer = guarded
+    if not is_owner:
+        answer = nct_centre_note(user, answer)
     if booking and not is_owner:
         # The model once copied its own EXAMPLE phone number into a read-back.
         # A customer's booking always belongs to the number they message from —
@@ -17084,6 +17204,31 @@ def stall_media_words(texts: list, plain: bool = False) -> str:
     if out and notes:
         out += " " + stall_quote(" ".join(reversed(notes)), 60)
     return out
+
+
+# [15 Dec 2026] IGNORE_AUTO_REPLIES=0 undoes.
+IGNORE_AUTO_REPLIES = os.getenv("IGNORE_AUTO_REPLIES", "1") != "0"
+# The opening of an automatic message ...
+_AUTO_OPEN_RE = re.compile(
+    r"\b(?:thank you for (?:contacting|your message|messaging|getting in touch)|auto-?(?:matic )?reply"
+    r"|automated (?:reply|message|response)|this is an automated)\b", re.IGNORECASE)
+# ... and, separately, the line that says nobody is there.
+_AWAY_RE = re.compile(
+    r"\b(?:currently (?:unavailable|away|out of (?:the )?office|closed)|outside (?:of )?(?:our |my )?(?:normal |usual )?"
+    r"(?:working|office|business|opening) hours|out of (?:the )?office until|on (?:annual )?leave until"
+    r"|away from (?:the|my) (?:office|desk))\b", re.IGNORECASE)
+_AUTO_PERSON_RE = re.compile(
+    r"\b(?:book\w*|appointment|car|van|vehicle|service|tyres?|reg|nct|battery|brakes?|engine|light|bring|drop\w*"
+    r"|need|want|fix|repair|price|quote|ready|collect|can|could|would|please|today|tomorrow|tonight|yes|ok|okay"
+    r"|i'?ll|i'?m|my|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|\d{2,3}\s*-?\s*[A-Z]{1,2}\s*-?\s*\d", re.IGNORECASE)
+
+
+def is_auto_reply(text: str) -> bool:
+    """An out-of-office / auto-reply: the auto-reply wording AND an 'away' line, no question, no booking words."""
+    t = " ".join((text or "").split())
+    if not t or len(t) > 500 or "?" in t:
+        return False
+    return bool(_AUTO_OPEN_RE.search(t) and _AWAY_RE.search(t) and not _AUTO_PERSON_RE.search(t))
 
 
 def stall_asks(text: str) -> bool:
@@ -26694,6 +26839,12 @@ def handle_message(sender: str, text: str, arrived_on: str = "", transcript_note
                 send_whatsapp(OWNER_WHATSAPP, f"\U0001F4C7 New customer messaged: +{sender}")
         except Exception:
             log.exception("Failed to record customer %s", sender)
+    if not is_owner and IGNORE_AUTO_REPLIES and is_auto_reply(text):
+        # [15 Dec 2026, Proace 212D8875] "Thank you for your message. We're currently unavailable outside our
+        # working hours" got a read-back of a booking for a day already gone. Recorded, never answered.
+        log.info("Auto-reply from %s - recorded, not answered", sender)
+        save_message(sender, "user", transcript_note or text)
+        return
     answer = ask_claude(sender, text, transcript_note)
     if not is_owner:  # the owner's own commands should stay snappy
         pause = REPLY_DELAY_SECONDS - (time.time() - _t0)
@@ -27336,6 +27487,7 @@ async def retell_function(request: Request):
                 settle_waitlist_after_booking(fields)
             except Exception:
                 log.exception("Voice waitlist bookkeeping failed")
+            voice_moved_from = voice_twin_cancel(fields)
             # Owner's rule: voice transcription can mishear a reg, name or date —
             # always text the customer a written confirmation so they can catch
             # and correct any mistake before their actual drop-off day.
@@ -27455,6 +27607,13 @@ async def retell_function(request: Request):
                 # to ring them), and anyone's window may have closed by then.
                 confirm += (" Also tell them: they are on our cancellation list for an "
                             "earlier day.")
+            if voice_moved_from:
+                try:
+                    _mv = date.fromisoformat(voice_moved_from).strftime("%A %d %B")
+                except Exception:
+                    _mv = voice_moved_from
+                confirm += (f" Also tell them: their earlier booking on {_mv} for the same job has been "
+                            "removed, so this new day is their only booking.")
             return {"booked": True, "date": fields["date"], "confirm": confirm}
         if fields.get("refused") == "bank_holiday":
             # save_booking pulled a far-off date back a year onto a bank holiday.
