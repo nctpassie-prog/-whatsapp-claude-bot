@@ -1363,6 +1363,32 @@ def auto_cancel_moved_booking(user: str, booking: dict, freed: list = None) -> s
         return ""
 
 
+def voice_twin_cancel(fields: dict) -> str:
+    """[15 Dec 2026, owner "add the same fix to the phone agents"] A phone booking that repeats a
+    same-job row of this car + number saved in the last 72 hours moves it: the old row goes (same
+    rule as the chat, _fresh_twin_day). Returns the removed date, or ''."""
+    if not AUTO_MOVE_CANCEL:
+        return ""
+    try:
+        reg = clean_reg(fields.get("reg", ""))
+        new_date = (fields.get("date") or "").strip()
+        digits = "".join(c for c in str(fields.get("phone") or "") if c.isdigit())
+        if not reg or not new_date or len(digits) < 9:
+            return ""
+        old_date = _fresh_twin_day(reg, digits, new_date, fields.get("need", ""))
+        if not old_date:
+            return ""
+        res = cancel_booking(digits, {"reg": reg, "date": old_date}, date_strict=True)
+        if (res or {}).get("cancelled") != 1:
+            return ""
+        send_telegram(f"\U0001f501 Booking moved (phone, same job booked again within 3 days): {reg} +{digits}\n"
+                      f"Old day {old_date} removed - now {new_date}.")
+        return old_date
+    except Exception:
+        log.exception("Voice twin cancel failed for %s", fields.get("phone"))
+        return ""
+
+
 def cancel_booking(user: str, fields: dict, allow_multiple: bool = False,
                    date_strict: bool = False, exclude_date: str = "") -> dict:
     """Cancel a booking: free the slot and remove the calendar entry.
@@ -27213,6 +27239,7 @@ async def retell_function(request: Request):
                 settle_waitlist_after_booking(fields)
             except Exception:
                 log.exception("Voice waitlist bookkeeping failed")
+            voice_moved_from = voice_twin_cancel(fields)
             # Owner's rule: voice transcription can mishear a reg, name or date —
             # always text the customer a written confirmation so they can catch
             # and correct any mistake before their actual drop-off day.
@@ -27332,6 +27359,13 @@ async def retell_function(request: Request):
                 # to ring them), and anyone's window may have closed by then.
                 confirm += (" Also tell them: they are on our cancellation list for an "
                             "earlier day.")
+            if voice_moved_from:
+                try:
+                    _mv = date.fromisoformat(voice_moved_from).strftime("%A %d %B")
+                except Exception:
+                    _mv = voice_moved_from
+                confirm += (f" Also tell them: their earlier booking on {_mv} for the same job has been "
+                            "removed, so this new day is their only booking.")
             return {"booked": True, "date": fields["date"], "confirm": confirm}
         if fields.get("refused") == "bank_holiday":
             # save_booking pulled a far-off date back a year onto a bank holiday.
