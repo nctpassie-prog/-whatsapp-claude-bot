@@ -5046,6 +5046,22 @@ _QUICK_LOOK_NOT_RE = re.compile(
     re.IGNORECASE)
 
 
+# 15 Dec 2026 (BMW 172D35463): "oil and filter change, fit my 2 run-flats, wheel
+# alignment ... could you check the front brakes and suspension while it's up on the
+# lift?" read as a hard job on the word "suspension" alone, and with the Christmas
+# no-hard-jobs rule the customer was offered Tue 5 January instead of the 16/17 Dec
+# the bot had just offered. A CHECK of the suspension (or brakes and suspension)
+# while the car is in for a service is the same quick look as "check the noise":
+# only that asked-for look comes out. A named suspension repair (shocks, springs,
+# arms, "suspension repair/replace"), or a knock "over bumps", stays hard.
+_SUSPENSION_CHECK_RE = re.compile(
+    r"(?:check|look at|have a look at|inspect|look over)\s+(?:over\s+)?(?:the\s+)?"
+    r"(?:(?:front|rear|back)\s+)?(?:(?:brakes?|tyres?|steering)\s*(?:and|&|,)\s*(?:the\s+)?)?"
+    r"(?:(?:front|rear|back)\s+)?suspension(?!\s+(?:repair|replace|work|arm|bush|spring))"
+    r"|suspension\s+(?:check|inspection)",
+    re.IGNORECASE)
+
+
 def service_quick_look(need: str) -> bool:
     """A general service plus nothing harder than a small symptom to look at: booked
     as a service, never against the hard-job quota (see above)."""
@@ -5056,7 +5072,8 @@ def service_quick_look(need: str) -> bool:
         return False
     # The car's description ("1.6 TDI engine") comes out FIRST, while the symptom
     # word after it still marks a fault; then the symptom words.
-    return not is_hard_job(_QUICK_LOOK_RE.sub(" ", _saturday_plain(n)))
+    plain = _SUSPENSION_CHECK_RE.sub(" ", _saturday_plain(n))
+    return not is_hard_job(_QUICK_LOOK_RE.sub(" ", plain))
 
 # Owner's decision 9 Sep 2026 (Tom Shields' Clio): a car LEFT WITH US for a week
 # or more does not eat a ramp on its drop-off day - nobody touches it that day, the
