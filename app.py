@@ -5004,7 +5004,10 @@ BOOK_AHEAD_WORDS = f"{BOOK_AHEAD_DAYS // 7} weeks" if BOOK_AHEAD_DAYS % 7 == 0 e
 HARD_NEEDS_FREE_SLOTS = int(os.environ.get("HARD_NEEDS_FREE_SLOTS", "4"))
 _HARD_RE = re.compile(
     r"injector|turbo|clutch|flywheel|gearbox|transmission|wheel bearing|"
-    r"suspension|shock|coil spring|axle|electric|emission|head gasket|"
+    # 15 Dec 2026 audit (John 202D24357): "an ELECTRIC nissan leaf" with a worn ball joint was a hard job on
+    # the word "electric" alone and got Tue 5 January. The car being electric is not an electrical fault.
+    r"suspension|shock|coil spring|axle|"
+    r"electric(?!\s+(?:car|vehicle|van|model|version|nissan|leaf|tesla|hybrid|one)\b)|emission|head gasket|"
     r"engine(?!\s+(service|oil))",
     re.IGNORECASE)
 
@@ -12982,6 +12985,79 @@ _BOOKING_CHANGE_RE = re.compile(
     r"|what\s+about|how\s+about|or|also|another|other)\b", re.IGNORECASE)
 
 
+# ---- 15 Dec 2026 conversation audit (owner: "we can't do so many mistakes") ----
+# 1) A day a COLLEAGUE agreed in this chat is never refused by the bot afterwards. Skoda 211D5850 (12 Dec): the
+#    customer asked "can I book a repair for Monday 14th December?", Dima answered "Sure we can do", and the next
+#    morning the bot told them "Monday 14 December is now fully booked" and booked Tue 22 Dec instead. 13 of 94
+#    bot chats (1-15 Dec) had a colleague say "can do / bring it over" after the bot said there was no space.
+#    STAFF_AGREED_DAY=0 undoes.
+STAFF_AGREED_DAY = os.getenv("STAFF_AGREED_DAY", "1") != "0"
+STAFF_AGREED_HOURS = float(os.getenv("STAFF_AGREED_HOURS", "72"))
+_STAFF_SHORT_YES_RE = re.compile(
+    r"^\W*(?:(?:hi|hello|hey)\W+(?:\w+\W+)?)?(?:sure|yes|yeah|yep|ok|okay|no problem|can do|we can do|of course"
+    r"|bring (?:it |the car |her |him )?(?:over|in)|pop in|perfect)\b", re.IGNORECASE)
+
+
+def _staff_agreed_day(user: str, iso: str) -> bool:
+    """True when, in the last STAFF_AGREED_HOURS, a colleague (WhatsApp app) named this day as one they take
+    the car, or answered the customer's own ask for this day with a short yes ("Sure we can do"). Never raises."""
+    if not STAFF_AGREED_DAY or not iso:
+        return False
+    try:
+        tz = ZoneInfo("Europe/Dublin")
+        with closing(db()) as conn:
+            rows = conn.execute(
+                "SELECT role, content, ts FROM messages WHERE wa_user = ? AND ts >= ? ORDER BY id",
+                (user, time.time() - STAFF_AGREED_HOURS * 3600)).fetchall()
+        last_cust = None
+        for role, content, ts in rows:
+            content = content or ""
+            if role == "user":
+                last_cust = (content, ts or 0)
+                continue
+            if role != "staff" or not is_real_staff_text(content):
+                continue
+            wrote = datetime.fromtimestamp(ts or 0, tz).date()
+            if iso in staff_named_days(content, wrote):
+                return True
+            if (last_cust and len(content) <= 60 and _STAFF_SHORT_YES_RE.search(content)
+                    and (ts or 0) - last_cust[1] <= 3 * 3600):
+                asked = datetime.fromtimestamp(last_cust[1], tz).date()
+                if iso in staff_named_days(last_cust[0], asked):
+                    return True
+    except Exception:
+        log.exception("_staff_agreed_day failed for %s", user)
+    return False
+
+
+# 2) The bot never sends the same "no" twice in a row. Jurijs 11D62580 (10 Dec) asked for the 17th six times
+#    and got "for this kind of work, the nearest free day I have is Monday 21 December" four times in five
+#    minutes; Marcus 2012CN1777 and Nathan 161D32113 got the same line twice. When the honest message the guard
+#    would send is one the bot has just sent, the customer is pushing back: hand the chat to a person instead.
+#    REPEAT_REFUSAL_HANDOVER=0 undoes.
+REPEAT_REFUSAL_HANDOVER = os.getenv("REPEAT_REFUSAL_HANDOVER", "1") != "0"
+REPEAT_HANDOVER_MSG = {
+    "en": "I can't change the diary myself, so I've asked the team about {day} for you — they'll reply here. 🙏",
+    "ru": "Я не могу сам менять расписание, поэтому спросил команду про {day} — вам ответят здесь. 🙏",
+    "lt": "Pats tvarkaraščio keisti negaliu, todėl paklausiau komandos dėl {day} — jie atsakys čia. 🙏",
+    "ro": "Nu pot schimba singur programul, așa că am întrebat echipa despre {day} — vă vor răspunde aici. 🙏",
+}
+
+
+def _bot_just_said(user: str, text: str, last_n: int = 3) -> bool:
+    """True when one of the bot's last `last_n` messages to this customer is `text` (spacing ignored)."""
+    want = " ".join((text or "").split())
+    if not want:
+        return False
+    try:
+        with closing(db()) as conn:
+            rows = conn.execute("SELECT content FROM messages WHERE wa_user = ? AND role = 'assistant'"
+                                " ORDER BY id DESC LIMIT ?", (user, last_n)).fetchall()
+        return any(" ".join((r[0] or "").split()) == want for r in rows)
+    except Exception:
+        return False
+
+
 def guard_day_proposal(user: str, answer: str, need_hint: str = "",
                        readback_done: bool = False) -> str:
     """If a reply offers a day this job cannot actually have, swap in the honest
@@ -13062,6 +13138,10 @@ def guard_day_proposal(user: str, answer: str, need_hint: str = "",
             # Every day it names, it turns down for the job: judge the first one
             # anyway - the honest message names a day that will take the job.
             pd, need, reason, prop, conversational = skipped
+        # [15 Dec 2026 audit] a day a colleague agreed in this chat stands - never "fully booked" after it
+        if pd >= today and _staff_agreed_day(user, pd.isoformat()):
+            log.info("Proposal for %s on %s kept: a colleague agreed that day", user, pd)
+            return answer
         # [thu29 item 5] A day before BOOKINGS_FROM is never offered either: the gate
         # refuses it the moment they say yes (Ion ...020, 23 Oct 2026: a comeback offered
         # "mâine, sâmbătă 24 octombrie", then "fully booked until 4 November" one line on).
@@ -13091,6 +13171,19 @@ def guard_day_proposal(user: str, answer: str, need_hint: str = "",
             log.info("Proposal for %s on %s replaced: %s-full (job=%r, %s)",
                      user, pd, reason, need[:60],
                      "conversational" if conversational else "confirm-format")
+            # [15 Dec 2026 audit] the same "no" again = they are pushing back: a person decides, not a loop
+            if REPEAT_REFUSAL_HANDOVER and _bot_just_said(user, answer):
+                wanted = f"{pd:%A} {pd.day} {pd:%B}"
+                log.info("Proposal for %s on %s: same refusal again - handed to the team", user, pd)
+                try:
+                    alert_owner(user, "🔁 Customer keeps asking for a day the bot refuses",
+                                f"They want {wanted} for: {(need or '')[:80]}. The bot's diary says no "
+                                f"({reason}-full) and offered {alt}. Can you fit them in, or tell them?",
+                                kind="sooner")
+                except Exception:
+                    log.exception("Repeat-refusal alert failed for %s", user)
+                return localize_dates(REPEAT_HANDOVER_MSG.get(lang, REPEAT_HANDOVER_MSG["en"]).format(
+                    day=wanted), lang)
             if reason == "hard" and pd.weekday() == 5 and not need_hint:
                 _saturday_refusal_alert(user, {"date": pd.isoformat(), "need": need})
     except Exception:
@@ -13857,7 +13950,11 @@ def _finish_reply(user: str, answer: str) -> str:
             answer = localize_dates(answer)   # [thu29 item 8]
             save_message(user, "assistant", answer)
             return answer
-        if (not is_owner and not already_booked
+        # [15 Dec 2026 audit] a day a colleague agreed in this chat is booked as a person promised it
+        staff_agreed = (not is_owner and not already_booked and _staff_agreed_day(user, _stored))
+        if staff_agreed:
+            log.info("Booking for %s on %s: a colleague agreed that day - capacity gates skipped", user, _stored)
+        if (not is_owner and not already_booked and not staff_agreed
                 and day_full_reason(booking.get("date", ""), booking.get("need", "")) == "hard"):
             alt = next_day_for_job(booking.get("need", ""))
             log.info("Booking for %s rejected: not a job for that day (hard-job quota, or "
@@ -13870,7 +13967,8 @@ def _finish_reply(user: str, answer: str) -> str:
             save_message(user, "assistant", answer)
             _saturday_refusal_alert(user, booking)
             return answer
-        if not is_owner and not already_booked and day_is_full(booking.get("date", ""), booking.get("need", "")):
+        if (not is_owner and not already_booked and not staff_agreed
+                and day_is_full(booking.get("date", ""), booking.get("need", ""))):
             log.info("Booking for full day %s rejected for %s", booking.get("date"), user)
             answer = full_day_text(reminder_lang_code(booking.get("lang", "")), booking.get("date", ""),
                                    booking.get("need", ""))
@@ -13933,7 +14031,7 @@ def _finish_reply(user: str, answer: str) -> str:
                 log.exception("Weekday cross-check failed for %s", user)
         is_new = True
         try:
-            is_new = save_booking(booking)
+            is_new = save_booking(booking, override_capacity=staff_agreed)
         except Exception:
             log.exception("Failed to save booking")
         if is_owner and not is_new and booking.get("refused") == "bank_holiday":
