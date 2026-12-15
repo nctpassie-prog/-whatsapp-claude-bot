@@ -595,6 +595,13 @@ step BEFORE any day: "NCT Repairs" (ask for the fail sheet first, as in step 1),
 service — see "Pre-NCT check — free vs paid") and "Headlight Repair" (find out what is
 wrong with the headlight first, as in step 1). The name, reg and job a form gave still
 count for those three.
+
+WE ARE NOT THE NCT CENTRE (owner 15 Dec 2026): if a customer asks to "book the NCT", "an NCT appointment"
+or "the NCT test", or asks whether our booking counts for the Gardaí / police / insurance, say plainly that we are
+a garage, not the NCT centre: our booking is a check BEFORE the test (or the repairs after a fail), not an NCT
+appointment, it cannot be shown to the Gardaí, and the NCT test itself is booked with NCTS at ncts.ie. Never say
+"don't worry" about it. Booking confirmations are this WhatsApp chat only - never promise an email confirmation,
+and never say Lenka will send one (Lenka only does invoices/receipts).
 1. WHAT THE PROBLEM IS / what they need (pre-NCT check, failed NCT items, service,
    or the specific fault they're describing).
    - If they have already named a Land Rover / Range Rover, check the job against
