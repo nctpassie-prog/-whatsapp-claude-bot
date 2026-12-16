@@ -5030,7 +5030,10 @@ BOOK_AHEAD_WORDS = f"{BOOK_AHEAD_DAYS // 7} weeks" if BOOK_AHEAD_DAYS % 7 == 0 e
 HARD_NEEDS_FREE_SLOTS = int(os.environ.get("HARD_NEEDS_FREE_SLOTS", "4"))
 _HARD_RE = re.compile(
     r"injector|turbo|clutch|flywheel|gearbox|transmission|wheel bearing|"
-    r"suspension|shock|coil spring|axle|electric|emission|head gasket|"
+    # 15 Dec 2026 audit (John 202D24357): "an ELECTRIC nissan leaf" with a worn ball joint was a hard job on
+    # the word "electric" alone and got Tue 5 January. The car being electric is not an electrical fault.
+    r"suspension|shock|coil spring|axle|"
+    r"electric(?!\s+(?:car|vehicle|van|model|version|nissan|leaf|tesla|hybrid|one)\b)|emission|head gasket|"
     r"engine(?!\s+(service|oil))",
     re.IGNORECASE)
 
@@ -13152,6 +13155,44 @@ _BOOKING_CHANGE_RE = re.compile(
     r"|what\s+about|how\s+about|or|also|another|other)\b", re.IGNORECASE)
 
 
+# ---- 15 Dec 2026 conversation audit (owner: "we can't do so many mistakes") ----
+# 2) The bot never sends the same "no" twice in a row. Jurijs 11D62580 (10 Dec) asked for the 17th six times
+#    and got "for this kind of work, the nearest free day I have is Monday 21 December" four times in five
+#    minutes; Marcus 2012CN1777 and Nathan 161D32113 got the same line twice. When the honest message the guard
+#    would send is one the bot has just sent, the customer is pushing back: hand the chat to a person instead.
+#    REPEAT_REFUSAL_HANDOVER=0 undoes.
+REPEAT_REFUSAL_HANDOVER = os.getenv("REPEAT_REFUSAL_HANDOVER", "1") != "0"
+REPEAT_HANDOVER_MSG = {
+    "en": "I can't change the diary myself, so I've asked the team about {day} for you — they'll reply here. 🙏",
+    "ru": "Я не могу сам менять расписание, поэтому спросил команду про {day} — вам ответят здесь. 🙏",
+    "lt": "Pats tvarkaraščio keisti negaliu, todėl paklausiau komandos dėl {day} — jie atsakys čia. 🙏",
+    "ro": "Nu pot schimba singur programul, așa că am întrebat echipa despre {day} — vă vor răspunde aici. 🙏",
+}
+
+
+URGENT_HARD_ASK_TEAM = os.getenv("URGENT_HARD_ASK_TEAM", "1") != "0"
+URGENT_ASK_MSG = {
+    "en": "As it's urgent, I've also asked the team whether they can fit you in sooner — they'll reply here.",
+    "ru": "Так как это срочно, я также спросил команду, смогут ли они принять вас раньше — вам ответят здесь.",
+    "lt": "Kadangi skubu, paklausiau komandos, ar jie galėtų priimti anksčiau — jie atsakys čia.",
+    "ro": "Fiind urgent, am întrebat și echipa dacă vă pot primi mai devreme — vă vor răspunde aici.",
+}
+
+
+def _bot_just_said(user: str, text: str, last_n: int = 3) -> bool:
+    """True when one of the bot's last `last_n` messages to this customer is `text` (spacing ignored)."""
+    want = " ".join((text or "").split())
+    if not want:
+        return False
+    try:
+        with closing(db()) as conn:
+            rows = conn.execute("SELECT content FROM messages WHERE wa_user = ? AND role = 'assistant'"
+                                " ORDER BY id DESC LIMIT ?", (user, last_n)).fetchall()
+        return any(" ".join((r[0] or "").split()) == want for r in rows)
+    except Exception:
+        return False
+
+
 # [15 Dec 2026, Mihai 12CE1130] He asked to "book an NCT appointment", got a pre-NCT check booked, never heard that we
 # are not the NCT centre, then asked if he could show our booking to the Garda and got "don't worry". And the bot
 # promised twice that "Lenka from the office will email your confirmation" (staff: no email is needed).
@@ -13341,6 +13382,34 @@ def guard_day_proposal(user: str, answer: str, need_hint: str = "",
             log.info("Proposal for %s on %s replaced: %s-full (job=%r, %s)",
                      user, pd, reason, need[:60],
                      "conversational" if conversational else "confirm-format")
+            wanted = f"{pd:%A} {pd.day} {pd:%B}"
+            urgent_line = localize_dates(URGENT_ASK_MSG.get(lang, URGENT_ASK_MSG["en"]), lang)
+            # [15 Dec 2026 audit] the same "no" again = they are pushing back: a person decides, not a loop
+            if REPEAT_REFUSAL_HANDOVER and (_bot_just_said(user, answer)
+                                            or _bot_just_said(user, answer + " " + urgent_line)):
+                log.info("Proposal for %s on %s: same refusal again - handed to the team", user, pd)
+                try:
+                    alert_owner(user, "🔁 Customer keeps asking for a day the bot refuses",
+                                f"They want {wanted} for: {(need or '')[:80]}. The bot's diary says no "
+                                f"({reason}-full) and offered {alt}. Can you fit them in, or tell them?",
+                                kind="sooner")
+                except Exception:
+                    log.exception("Repeat-refusal alert failed for %s", user)
+                return localize_dates(REPEAT_HANDOVER_MSG.get(lang, REPEAT_HANDOVER_MSG["en"]).format(
+                    day=wanted), lang)
+            # [15 Dec 2026, owner: "sometimes staff add hard jobs because they see better the situation in
+            # the garage"] The bot keeps the hard-job rule, but a customer who says it is urgent is not left
+            # with "January": the team is asked now and the customer is told so. URGENT_HARD_ASK_TEAM=0 undoes.
+            if (URGENT_HARD_ASK_TEAM and reason == "hard"
+                    and _WANTS_SOONER_RE.search(_newest_customer_text(user) or "")):
+                try:
+                    alert_owner(user, "⚡ Urgent hard job - the bot's diary says no",
+                                f"They want it soon ({wanted}) for: {(need or '')[:80]}. The bot offered {alt}. "
+                                f"You can see the garage - can you fit them in sooner?", kind="sooner")
+                    answer = answer + " " + urgent_line
+                    log.info("Proposal for %s on %s: urgent hard job - team asked", user, pd)
+                except Exception:
+                    log.exception("Urgent hard-job alert failed for %s", user)
             if reason == "hard" and pd.weekday() == 5 and not need_hint:
                 _saturday_refusal_alert(user, {"date": pd.isoformat(), "need": need})
     except Exception:
