@@ -44,44 +44,6 @@ class ElectricCarIsNotAnElectricalFault(unittest.TestCase):
         self.assertTrue(app.is_hard_job("electrics keep cutting out"))
 
 
-class StaffAgreedDay(unittest.TestCase):
-    def test_short_yes_to_customers_day(self):
-        # Skoda 211D5850: "can I book a repair for Monday 14th December?" - "Hi" - "Sure we can do"
-        user = "353800000001"
-        mon = _weekday_ahead(0)
-        _say(user, "user", f"Hello, can I book a repair for Monday {_ord(mon.day)} {mon:%B}?", 600)
-        _say(user, "staff", "Hi", 560)
-        _say(user, "staff", "Sure we can do", 550)
-        _say(user, "user", "Thank you", 500)
-        self.assertTrue(app._staff_agreed_day(user, mon.isoformat()))
-        self.assertFalse(app._staff_agreed_day(user, (mon + timedelta(days=1)).isoformat()))
-
-    def test_colleague_names_the_day(self):
-        user = "353800000002"
-        wed = _weekday_ahead(2)
-        _say(user, "user", "Any chance this week?", 900)
-        _say(user, "staff", f"Can do {_ord(wed.day)}", 800)
-        self.assertTrue(app._staff_agreed_day(user, wed.isoformat()))
-
-    def test_no_colleague_no_agreement(self):
-        user = "353800000003"
-        mon = _weekday_ahead(0)
-        _say(user, "user", f"Can I come Monday {_ord(mon.day)} {mon:%B}?", 600)
-        _say(user, "assistant", "Sure, Monday works", 590)
-        self.assertFalse(app._staff_agreed_day(user, mon.isoformat()))
-
-    def test_switch_off(self):
-        user = "353800000004"
-        wed = _weekday_ahead(2)
-        _say(user, "staff", f"Can do {_ord(wed.day)}", 800)
-        old = app.STAFF_AGREED_DAY
-        app.STAFF_AGREED_DAY = False
-        try:
-            self.assertFalse(app._staff_agreed_day(user, wed.isoformat()))
-        finally:
-            app.STAFF_AGREED_DAY = old
-
-
 class NoSameRefusalTwice(unittest.TestCase):
     def test_bot_just_said(self):
         user = "353800000005"
@@ -129,8 +91,8 @@ class GuardEndToEnd(unittest.TestCase):
         _say(user, "user", "check turbo pipes for leaks", 300)
         _say(user, "staff", f"Can do {_ord(thu.day)}", 250)
         _say(user, "user", "great", 200)
-        offer = self._offer(thu)
-        self.assertEqual(app.guard_day_proposal(user, offer), offer)
+        out = app.guard_day_proposal(user, self._offer(thu))
+        self.assertNotIn("nearest free day", out)   # main's 16 Dec staff_agreed_day keeps the colleague's day
 
     def test_urgent_hard_job_asks_the_team(self):
         user = "353800000008"
@@ -140,6 +102,11 @@ class GuardEndToEnd(unittest.TestCase):
         self.assertIn("nearest free day", out)
         self.assertIn("asked the team", out)
         self.assertEqual(len(self.alerts), 1)
+        _say(user, "assistant", out, 60)
+        _say(user, "user", "please, it's urgent", 30)
+        again = app.guard_day_proposal(user, self._offer(thu))
+        self.assertNotIn("nearest free day", again)
+        self.assertEqual(len(self.alerts), 2)   # one repeat alert, no second urgent alert
 
 
 if __name__ == "__main__":

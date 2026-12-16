@@ -5722,6 +5722,67 @@ def _saturday_refusal_alert(user: str, booking: dict) -> None:
     except Exception:
         log.exception("Saturday refusal alert failed for %s", user)
 
+def staff_agreed_day(user: str, iso: str, days: int = 3) -> bool:
+    """[16 Dec 2026] A real colleague line of the last `days` days invites them in on `iso` (_hold_offer_days: "Thursday
+    is good", "We can do Thursday") and no later colleague line takes a day back."""
+    try:
+        tz = ZoneInfo("Europe/Dublin")
+        with closing(db()) as conn:
+            rows = conn.execute("SELECT role, content, ts, COALESCE(kind, '') FROM messages WHERE wa_user = ?"
+                                " AND ts >= ? ORDER BY id DESC LIMIT 120",
+                                (user, time.time() - days * 86400)).fetchall()
+        newer = []
+        for i, (role, content, ts, _kind) in enumerate(rows):          # newest first
+            content = content or ""
+            if role != "staff" or not is_real_staff_text(content):
+                continue
+            wrote = datetime.fromtimestamp(ts or 0, tz).date()
+            if iso in _hold_offer_days(content, wrote):
+                if any(_HOLD_TAKEN_BACK_RE.search(n) or _GAP_STAFF_DECLINE_RE.search(n) for n in newer):
+                    return False
+                # review 16 Dec: "Thursday is good" to "will it be ready Thursday?" agrees no visit
+                why = _hold_turn_why(list(rows), i, wrote) if i > 0 else ""
+                if why:
+                    log.info("Staff day %s for %s not kept: %s", iso, user, why)
+                return not why
+            newer.append(content)
+        return False
+    except Exception:
+        log.exception("staff_agreed_day failed for %s", user)
+        return False
+
+
+def staff_day_kept_reply(user: str, iso: str, need: str, reason: str, lang: str) -> str:
+    """[16 Dec 2026] What the customer is told instead of a later day: in full the first time, then a short line
+    (no repeated 'passed on' - owner 24 Nov). The owner's alert goes out once."""
+    _staff_day_kept_alert(user, iso, need, reason)
+    key = f"staff_day_kept_said:{user}:{iso}"
+    table = STAFF_DAY_KEPT_AGAIN_MSG if get_setting(key) else STAFF_DAY_KEPT_MSG
+    try:
+        set_setting(key, str(int(time.time())))
+    except Exception:
+        log.exception("staff_day_kept_said failed for %s", user)
+    return localize_dates(table.get(lang, table["en"]).format(
+        day=date.fromisoformat(iso).strftime("%A %d %B")), lang)
+
+
+def _staff_day_kept_alert(user: str, iso: str, need: str, reason: str) -> None:
+    """Once per customer and day: the colleague's agreed day is not in the diary and the bot could not book it."""
+    try:
+        key = f"staff_day_kept:{user}:{iso}"
+        if get_setting(key):
+            return
+        why = "hard-job" if reason == "hard" else reason
+        alert_owner(user, "📌 Colleague agreed a day - not in the diary",
+                    f"A colleague agreed {date.fromisoformat(iso).strftime('%A %d %B')} in this chat "
+                    f"({(need or 'no job given')[:80]}). The bot can't book it itself ({why} rule), so it told "
+                    "the customer the team has that day and will confirm. Please add it to the diary and reply "
+                    "to their question.", kind="staff_day_kept")
+        set_setting(key, str(int(time.time())))
+    except Exception:
+        log.exception("Staff-day-kept alert failed for %s", user)
+
+
 def next_day_for_job(need: str, not_before: str = "") -> str:
     """Nearest bookable day for this job, nicely formatted — for the honest
     'that day is full for this kind of work' message. With not_before (a bank holiday
@@ -5753,6 +5814,30 @@ PAST_READBACK_MSG = {
     "ru": "Извините, я указал старую дату. Ближайший свободный день для этого — {alt}. Подойдёт?",
     "lt": "Atsiprašau, nurodžiau seną datą. Artimiausia laisva diena tam — {alt}. Ar tiktų?",
     "ro": "Ne pare rău — am scris o dată veche. Cea mai apropiată zi liberă pentru asta este {alt}. Vă convine?",
+}
+
+# [16 Dec 2026, owner "yes"] BMW F30 …704: the colleague wrote "Thursday is good" on 15 Dec; on 16 Dec the customer
+# asked "Could I get a time for tomorrow?" and the bot answered twice "for this kind of work, the nearest free day I
+# have is Tuesday 05 January" (the job had suspension in it - a hard job under the Christmas rule). A day a colleague
+# agreed in this chat in the last 3 days is never replaced by a later one: the customer is told the team has it and
+# will confirm the details, and the owner gets one alert to put it in the diary. STAFF_DAY_KEEP=0 undoes.
+STAFF_DAY_KEEP = os.getenv("STAFF_DAY_KEEP", "1") != "0"
+STAFF_DAY_KEPT_MSG = {
+    "en": "Thanks! The team already agreed {day} with you, so that stands — I've passed your message on and they'll "
+          "confirm the details here.",
+    "ru": "Спасибо! Команда уже договорилась с вами на {day}, так что всё в силе — я передал ваше сообщение, и они "
+          "подтвердят детали здесь.",
+    "lt": "Ačiū! Komanda jau sutarė su jumis {day}, tad tai galioja — perdaviau jūsų žinutę, ir jie čia patvirtins "
+          "detales.",
+    "ro": "Mulțumim! Echipa a stabilit deja {day} cu dumneavoastră, deci rămâne așa — am transmis mesajul și vă vor "
+          "confirma detaliile aici.",
+}
+
+STAFF_DAY_KEPT_AGAIN_MSG = {
+    "en": "Yes — {day} stands, the team will confirm the details here.",
+    "ru": "Да — {day} в силе, команда подтвердит детали здесь.",
+    "lt": "Taip — {day} galioja, komanda čia patvirtins detales.",
+    "ro": "Da — {day} rămâne, echipa vă confirmă detaliile aici.",
 }
 
 HARD_FULL_MSG = {
@@ -8150,6 +8235,10 @@ def clear_human_takeover(user: str) -> None:
     """Hand the chat back to the bot (e.g. owner sends the resume keyword)."""
     with closing(db()) as conn, conn:
         conn.execute("DELETE FROM human_takeover WHERE wa_user = ?", (user,))
+    try:
+        set_setting(f"partner_clear:{user}", str(time.time()))     # [16 Dec 2026] ends a partner_chat() silence too
+    except Exception:
+        log.exception("partner_clear failed for %s", user)
 
 ASSIST_WHILE_STAFF = (
     "\n\nSPECIAL SITUATION: a COLLEAGUE is personally handling this conversation, so "
@@ -10555,7 +10644,46 @@ def human_handling(user: str) -> bool:
             "SELECT ts FROM human_takeover WHERE wa_user = ?", (user,)).fetchone()
     if bool(row) and (time.time() - (row[0] or 0)) < AUTO_RESUME_HOURS * 3600:
         return True
-    return colleague_asked_first(user)      # [thu29 item 2]
+    return colleague_asked_first(user) or partner_chat(user)      # [thu29 item 2] / [16 Dec 2026]
+
+
+# [16 Dec 2026, owner "yes"] Radio King (…357, Ford Transit camera/radio): a colleague opened the chat with "Hi Nick
+# / Ring you from Northwest garage / Have a car there with ... / Can you help us?" - WE were their customer. Three hours
+# after the colleague's last line the bot came back and told the supplier "I'll pop in to collect it" and "We'll be
+# there around 10am tomorrow". A chat where a colleague introduced US as the one asking (we are calling from the
+# garage, "can you help us", a car of our customer's) is a supplier / partner chat: the bot stays out of it for
+# PARTNER_CHAT_DAYS after that line. PARTNER_CHAT_GUARD=0 undoes.
+PARTNER_CHAT_GUARD = os.getenv("PARTNER_CHAT_GUARD", "1") != "0"
+PARTNER_CHAT_DAYS = float(os.getenv("PARTNER_CHAT_DAYS", "3"))
+# review 16 Dec: an introduction alone ("Ring you from Northwest garage, your car is ready") is what a colleague says to
+# a customer too - only US asking THEM for help, or our customer's car, marks a supplier chat.
+_PARTNER_STAFF_RE = re.compile(
+    r"\b(?:can|could|would)\s+(?:you|u)\s+(?:please\s+)?help\s+us(?!\s+with\s+(?:the|your)\s+(?:reg|photo|pics?|details))\b"
+    r"|\bfor\s+(?:a|one of)\s+(?:our|my)\s+customers?\b|\b(?:our|my)\s+customer'?s\s+(?:car|van|jeep)\b",
+    re.IGNORECASE)
+
+
+def partner_chat(user: str) -> bool:
+    """True when a real colleague line of the last PARTNER_CHAT_DAYS introduced US as the one asking (we ring from
+    the garage, "can you help us", our customer's car): the other side is a supplier or partner, not a customer."""
+    if not PARTNER_CHAT_GUARD:
+        return False
+    try:
+        since = time.time() - PARTNER_CHAT_DAYS * 86400
+        try:    # the resume keyword / botresume hands the chat back (clear_human_takeover)
+            since = max(since, float(get_setting(f"partner_clear:{user}") or 0))
+        except ValueError:
+            pass
+        with closing(db()) as conn:
+            rows = conn.execute("SELECT content FROM messages WHERE wa_user = ? AND role = 'staff' AND ts > ?"
+                                " ORDER BY ts DESC LIMIT 60", (user, since)).fetchall()
+        hit = any(_PARTNER_STAFF_RE.search(r[0] or "") and is_real_staff_text(r[0] or "") for r in rows)
+        if hit:
+            log.info("Partner chat %s: a colleague asked them for something - the bot stays out", user)
+        return hit
+    except Exception:
+        log.exception("partner_chat failed for %s", user)
+        return False
 
 
 # [4 Nov 2026] …775, 17:00: "Dima tat normal cu mașina?" six hours after Dima's last line got the bot's
@@ -13028,50 +13156,6 @@ _BOOKING_CHANGE_RE = re.compile(
 
 
 # ---- 15 Dec 2026 conversation audit (owner: "we can't do so many mistakes") ----
-# 1) A day a COLLEAGUE agreed in this chat is never refused by the bot afterwards. Skoda 211D5850 (12 Dec): the
-#    customer asked "can I book a repair for Monday 14th December?", Dima answered "Sure we can do", and the next
-#    morning the bot told them "Monday 14 December is now fully booked" and booked Tue 22 Dec instead. 13 of 94
-#    bot chats (1-15 Dec) had a colleague say "can do / bring it over" after the bot said there was no space.
-#    STAFF_AGREED_DAY=0 undoes.
-STAFF_AGREED_DAY = os.getenv("STAFF_AGREED_DAY", "1") != "0"
-STAFF_AGREED_HOURS = float(os.getenv("STAFF_AGREED_HOURS", "72"))
-_STAFF_SHORT_YES_RE = re.compile(
-    r"^\W*(?:(?:hi|hello|hey)\W+(?:\w+\W+)?)?(?:sure|yes|yeah|yep|ok|okay|no problem|can do|we can do|of course"
-    r"|bring (?:it |the car |her |him )?(?:over|in)|pop in|perfect)\b", re.IGNORECASE)
-
-
-def _staff_agreed_day(user: str, iso: str) -> bool:
-    """True when, in the last STAFF_AGREED_HOURS, a colleague (WhatsApp app) named this day as one they take
-    the car, or answered the customer's own ask for this day with a short yes ("Sure we can do"). Never raises."""
-    if not STAFF_AGREED_DAY or not iso:
-        return False
-    try:
-        tz = ZoneInfo("Europe/Dublin")
-        with closing(db()) as conn:
-            rows = conn.execute(
-                "SELECT role, content, ts FROM messages WHERE wa_user = ? AND ts >= ? ORDER BY id",
-                (user, time.time() - STAFF_AGREED_HOURS * 3600)).fetchall()
-        last_cust = None
-        for role, content, ts in rows:
-            content = content or ""
-            if role == "user":
-                last_cust = (content, ts or 0)
-                continue
-            if role != "staff" or not is_real_staff_text(content):
-                continue
-            wrote = datetime.fromtimestamp(ts or 0, tz).date()
-            if iso in staff_named_days(content, wrote):
-                return True
-            if (last_cust and len(content) <= 60 and _STAFF_SHORT_YES_RE.search(content)
-                    and (ts or 0) - last_cust[1] <= 3 * 3600):
-                asked = datetime.fromtimestamp(last_cust[1], tz).date()
-                if iso in staff_named_days(last_cust[0], asked):
-                    return True
-    except Exception:
-        log.exception("_staff_agreed_day failed for %s", user)
-    return False
-
-
 # 2) The bot never sends the same "no" twice in a row. Jurijs 11D62580 (10 Dec) asked for the 17th six times
 #    and got "for this kind of work, the nearest free day I have is Monday 21 December" four times in five
 #    minutes; Marcus 2012CN1777 and Nathan 161D32113 got the same line twice. When the honest message the guard
@@ -13265,10 +13349,6 @@ def guard_day_proposal(user: str, answer: str, need_hint: str = "",
             log.info("Read-back for %s named a past day %s - replaced", user, pd)
             return localize_dates(PAST_READBACK_MSG.get(lang, PAST_READBACK_MSG["en"]).format(
                 alt=next_day_for_job(need)), lang)
-        # [15 Dec 2026 audit] a day a colleague agreed in this chat stands - never "fully booked" after it
-        if pd >= today and _staff_agreed_day(user, pd.isoformat()):
-            log.info("Proposal for %s on %s kept: a colleague agreed that day", user, pd)
-            return answer
         # [thu29 item 5] A day before BOOKINGS_FROM is never offered either: the gate
         # refuses it the moment they say yes (Ion ...020, 23 Oct 2026: a comeback offered
         # "mâine, sâmbătă 24 octombrie", then "fully booked until 4 November" one line on).
@@ -13290,6 +13370,10 @@ def guard_day_proposal(user: str, answer: str, need_hint: str = "",
                 log.info("Proposal for %s on %s replaced: keeps own booking %s (%s-full)", user, pd, own, reason)
                 return localize_dates(KEEP_BOOKING_MSG.get(lang, KEEP_BOOKING_MSG["en"]).format(
                     day=date.fromisoformat(own).strftime("%A %d %B")), lang)
+            if STAFF_DAY_KEEP and staff_agreed_day(user, pd.isoformat()):
+                # [16 Dec 2026] a colleague agreed this very day: never overrule them with a later one
+                log.info("Proposal for %s on %s kept: a colleague agreed that day (%s-full)", user, pd, reason)
+                return staff_day_kept_reply(user, pd.isoformat(), need, reason, lang)
             if reason == "hard":
                 answer = localize_dates(HARD_FULL_MSG.get(lang, HARD_FULL_MSG["en"]).format(alt=alt)
                                         + service_alt_line(lang, pd.isoformat(), need), lang)
@@ -13298,25 +13382,11 @@ def guard_day_proposal(user: str, answer: str, need_hint: str = "",
             log.info("Proposal for %s on %s replaced: %s-full (job=%r, %s)",
                      user, pd, reason, need[:60],
                      "conversational" if conversational else "confirm-format")
-            # [15 Dec 2026, owner: "sometimes staff add hard jobs because they see better the situation in
-            # the garage"] The bot keeps the hard-job rule, but a customer who says it is urgent is not left
-            # with "January": the team is asked now and the customer is told so. URGENT_HARD_ASK_TEAM=0 undoes.
-            if (URGENT_HARD_ASK_TEAM and reason == "hard"
-                    and _WANTS_SOONER_RE.search(_newest_customer_text(user) or "")
-                    and not _bot_just_said(user, answer)):
-                wanted = f"{pd:%A} {pd.day} {pd:%B}"
-                try:
-                    alert_owner(user, "⚡ Urgent hard job - the bot's diary says no",
-                                f"They want it soon ({wanted}) for: {(need or '')[:80]}. The bot offered {alt}. "
-                                f"You can see the garage - can you fit them in sooner?", kind="sooner")
-                    answer = answer + " " + localize_dates(
-                        URGENT_ASK_MSG.get(lang, URGENT_ASK_MSG["en"]), lang)
-                    log.info("Proposal for %s on %s: urgent hard job - team asked", user, pd)
-                except Exception:
-                    log.exception("Urgent hard-job alert failed for %s", user)
+            wanted = f"{pd:%A} {pd.day} {pd:%B}"
+            urgent_line = localize_dates(URGENT_ASK_MSG.get(lang, URGENT_ASK_MSG["en"]), lang)
             # [15 Dec 2026 audit] the same "no" again = they are pushing back: a person decides, not a loop
-            if REPEAT_REFUSAL_HANDOVER and _bot_just_said(user, answer):
-                wanted = f"{pd:%A} {pd.day} {pd:%B}"
+            if REPEAT_REFUSAL_HANDOVER and (_bot_just_said(user, answer)
+                                            or _bot_just_said(user, answer + " " + urgent_line)):
                 log.info("Proposal for %s on %s: same refusal again - handed to the team", user, pd)
                 try:
                     alert_owner(user, "🔁 Customer keeps asking for a day the bot refuses",
@@ -13327,6 +13397,19 @@ def guard_day_proposal(user: str, answer: str, need_hint: str = "",
                     log.exception("Repeat-refusal alert failed for %s", user)
                 return localize_dates(REPEAT_HANDOVER_MSG.get(lang, REPEAT_HANDOVER_MSG["en"]).format(
                     day=wanted), lang)
+            # [15 Dec 2026, owner: "sometimes staff add hard jobs because they see better the situation in
+            # the garage"] The bot keeps the hard-job rule, but a customer who says it is urgent is not left
+            # with "January": the team is asked now and the customer is told so. URGENT_HARD_ASK_TEAM=0 undoes.
+            if (URGENT_HARD_ASK_TEAM and reason == "hard"
+                    and _WANTS_SOONER_RE.search(_newest_customer_text(user) or "")):
+                try:
+                    alert_owner(user, "⚡ Urgent hard job - the bot's diary says no",
+                                f"They want it soon ({wanted}) for: {(need or '')[:80]}. The bot offered {alt}. "
+                                f"You can see the garage - can you fit them in sooner?", kind="sooner")
+                    answer = answer + " " + urgent_line
+                    log.info("Proposal for %s on %s: urgent hard job - team asked", user, pd)
+                except Exception:
+                    log.exception("Urgent hard-job alert failed for %s", user)
             if reason == "hard" and pd.weekday() == 5 and not need_hint:
                 _saturday_refusal_alert(user, {"date": pd.isoformat(), "need": need})
     except Exception:
@@ -14095,11 +14178,17 @@ def _finish_reply(user: str, answer: str) -> str:
             answer = localize_dates(answer)   # [thu29 item 8]
             save_message(user, "assistant", answer)
             return answer
-        # [15 Dec 2026 audit] a day a colleague agreed in this chat is booked as a person promised it
-        staff_agreed = (not is_owner and not already_booked and _staff_agreed_day(user, _stored))
-        if staff_agreed:
-            log.info("Booking for %s on %s: a colleague agreed that day - capacity gates skipped", user, _stored)
-        if (not is_owner and not already_booked and not staff_agreed
+        _sd_reason = "" if (is_owner or already_booked or not STAFF_DAY_KEEP) else \
+            day_full_reason(booking.get("date", ""), booking.get("need", ""))
+        if _sd_reason and _stored and staff_agreed_day(user, _stored):
+            # [16 Dec 2026] a colleague agreed this day: their yes is not answered with a later one
+            log.info("Booking for %s on %s not written (%s-full) - a colleague agreed that day", user, _stored,
+                     _sd_reason)
+            answer = staff_day_kept_reply(user, _stored, booking.get("need", ""), _sd_reason,
+                                          reminder_lang_code(booking.get("lang", "")))
+            save_message(user, "assistant", answer)
+            return answer
+        if (not is_owner and not already_booked
                 and day_full_reason(booking.get("date", ""), booking.get("need", "")) == "hard"):
             alt = next_day_for_job(booking.get("need", ""))
             log.info("Booking for %s rejected: not a job for that day (hard-job quota, or "
@@ -14112,8 +14201,7 @@ def _finish_reply(user: str, answer: str) -> str:
             save_message(user, "assistant", answer)
             _saturday_refusal_alert(user, booking)
             return answer
-        if (not is_owner and not already_booked and not staff_agreed
-                and day_is_full(booking.get("date", ""), booking.get("need", ""))):
+        if not is_owner and not already_booked and day_is_full(booking.get("date", ""), booking.get("need", "")):
             log.info("Booking for full day %s rejected for %s", booking.get("date"), user)
             answer = full_day_text(reminder_lang_code(booking.get("lang", "")), booking.get("date", ""),
                                    booking.get("need", ""))
@@ -14176,7 +14264,7 @@ def _finish_reply(user: str, answer: str) -> str:
                 log.exception("Weekday cross-check failed for %s", user)
         is_new = True
         try:
-            is_new = save_booking(booking, override_capacity=staff_agreed)
+            is_new = save_booking(booking)
         except Exception:
             log.exception("Failed to save booking")
         if is_owner and not is_new and booking.get("refused") == "bank_holiday":
@@ -14497,6 +14585,39 @@ def _finish_reply(user: str, answer: str) -> str:
     save_message(user, "assistant", answer)
     return answer
 
+# [16 Dec 2026, owner "yes"] …131 sent only "diiaboss@icloud.com" and got a reply in Hungarian - the model guessed a
+# language from an email address. When nothing the customer wrote in the last 30 days has a real word in it (only an
+# email, a link, a number, a reg, a photo/sticker note), the model is told to reply in English. NO_WORDS_LANG_HINT=0
+# undoes.
+NO_WORDS_LANG_HINT = os.getenv("NO_WORDS_LANG_HINT", "1") != "0"
+_NO_WORDS_STRIP_RE = re.compile(
+    r"\[[^\]]*\]|\S+@\S+|(?:https?://|www\.)\S+|\b\d{2,3}\s*-?\s*[a-z]{1,2}\s*-?\s*\d{1,6}\b|[\d+().\-/:#]+",
+    re.IGNORECASE)
+_NO_WORDS_WORD_RE = re.compile(r"[^\W\d_]{2,}")
+NO_WORDS_LANG_MSG = ("\n\nLANGUAGE: nothing the customer has written so far has any words in it (only an email "
+                     "address, a link, a number or a reg). An email address or a name says NOTHING about their "
+                     "language - reply in ENGLISH.")
+
+
+def no_words_lang_hint(user: str) -> str:
+    if not NO_WORDS_LANG_HINT:
+        return ""
+    try:
+        with closing(db()) as conn:
+            rows = conn.execute("SELECT content FROM messages WHERE wa_user = ? AND role = 'user' AND ts >= ?"
+                                " ORDER BY ts DESC LIMIT 60", (user, time.time() - 30 * 86400)).fetchall()
+        if not rows:
+            return ""
+        for (c,) in rows:
+            if _NO_WORDS_WORD_RE.search(_NO_WORDS_STRIP_RE.sub(" ", c or "")):
+                return ""
+        log.info("No-words chat %s: reply in English", user)
+        return NO_WORDS_LANG_MSG
+    except Exception:
+        log.exception("no_words_lang_hint failed for %s", user)
+        return ""
+
+
 def ask_claude(user: str, text: str, transcript_note: str = "") -> str:
     """`transcript_note` is what gets stored in the chat history instead of `text` —
     used when `text` is an internal instruction (e.g. 'customer sent a sticker'), so
@@ -14511,7 +14632,7 @@ def ask_claude(user: str, text: str, transcript_note: str = "") -> str:
     if OWNER_WHATSAPP and user == OWNER_WHATSAPP:
         dynamic += OWNER_HINT
     else:
-        dynamic += contact_hint(user) + customer_context(user) + team_status_note(user)
+        dynamic += contact_hint(user) + customer_context(user) + team_status_note(user) + no_words_lang_hint(user)
         if len(messages) <= 1 and len(_WORD_RE_WELCOME.findall(text or "")) <= 4:
             # first message, and only a greeting or a few words (22 Nov 2026: Gemini answered "my xenon bulb
             # is flickering on a 2012 passat" with the welcome line and nothing else)
@@ -14526,7 +14647,8 @@ def ask_claude_image(user: str, images: list, caption: str) -> str:
             f"[Customer sent {len(images)} photos]"
     save_message(user, "user", (label + " " + note).strip())
     history = get_history(user)
-    dynamic = availability_block() + contact_hint(user) + customer_context(user) + team_status_note(user)
+    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + team_status_note(user)
+               + no_words_lang_hint(user))
     if len(history) <= 1:
         dynamic += WELCOME_HINT
     system_prompt = (load_system_prompt(), dynamic)
@@ -14554,7 +14676,8 @@ def ask_claude_pdf(user: str, pdf_b64: str, caption: str, filename: str = "") ->
     save_message(user, "user",
                  ("[Customer sent a document] " + (filename or "") + " " + note).strip())
     history = get_history(user)
-    dynamic = availability_block() + contact_hint(user) + customer_context(user) + team_status_note(user)
+    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + team_status_note(user)
+               + no_words_lang_hint(user))
     if len(history) <= 1:
         dynamic += WELCOME_HINT
     system_prompt = (load_system_prompt(), dynamic)
@@ -26948,7 +27071,8 @@ VIDEO_MAX_BYTES = int(os.environ.get("VIDEO_MAX_MB", "12")) * 1024 * 1024
 def ask_gemini_video(user: str, b64: str, mime: str, caption: str) -> str:
     note = (caption or "").strip()
     history = get_history(user)
-    dynamic = availability_block() + contact_hint(user) + customer_context(user) + team_status_note(user)
+    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + team_status_note(user)
+               + no_words_lang_hint(user))
     if not history:
         dynamic += WELCOME_HINT
     prompt_text = (
