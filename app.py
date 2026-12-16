@@ -13958,8 +13958,234 @@ def match_reply_language(user: str, answer: str) -> str:
     return answer
 
 
+# [16 Dec 2026, owner "make the comeback rule"] BMW 182D26439 (…248) collected the car after a service at ~17:00; at
+# 21:41 "Popped after from collecting it around 20 mins driving", a video of the oil-level warning, "I don't know if
+# it's safe to drive" - and the bot went on to offer the next free day, Monday 28 December, as for any new job. A
+# problem right after a visit is a COMEBACK for the team: the bot books no day, never judges safety itself, tells the
+# customer the team has it as a priority and alerts once. Review 16 Dec: it starts only when the message ties a fault
+# to the visit (or the car was collected in the last 3 days), never for a booking request, another car or a stale
+# message; it says the holding line at most twice and lets booking requests through; it ends when a colleague writes
+# or after 24 h. FRESH_COMEBACK=0 undoes.
+FRESH_COMEBACK = os.getenv("FRESH_COMEBACK", "1") != "0"
+_FRESH_CB_FAULT_RE = re.compile(
+    r"\b(?:popped|came|come|went|lit|flash\w*)\s+(?:up|on)\b|\bpopped\b"
+    r"|\b(?:warning|engine|oil|check engine|abs|airbag|dpf|glow ?plug|battery|tyre pressure|eml)\s+(?:light|lamp"
+    r"|warning|symbol|message)\b|\bwarning (?:light|on|came|popped|message)\b"
+    r"|\b(?:leak\w*|smok\w*|noise|knock\w*|rattl\w*|vibrat\w*|squeal\w*|overfill\w*|too much oil|over (?:the )?max)"
+    r"|\b(?:won'?t|doesn'?t|does not|will not|wont) (?:start|work|drive)\b|\bnot working\b"
+    r"|\bsafe to drive\b"
+    r"|s-a aprins|martor|scurge|zgomot|загорел|лампочк|теч[ьёе]|шум|užsidegė|zapalił\w* się|kontrolk\w*|wyciek",
+    re.IGNORECASE)
+_FRESH_CB_LINK_RE = re.compile(   # the fault is tied to the visit
+    r"\b(?:after|since|when i)\b[^.?!\n]{0,25}\b(?:collect\w*|pick\w*\s+(?:it|the car|the van|her|him)\s+up|picked up"
+    r"|got (?:it|the car|the van) back|the service|the repair|the work|you (?:did|fixed|serviced|repaired|changed"
+    r"|worked))|\bjust (?:collected|picked)\b|\bon the way home\b|\bdriving home\b"
+    r"|\bstill (?:the same|there|not|on|doing)\b|\b(?:same|again)\b[^.?!\n]{0,20}\b(?:problem|issue|noise|light)\b"
+    r"|după ce am luat|dupa ce am luat|după service|dupa service|после того как забрал|после сервиса|po serviso"
+    r"|po odbiorze|po serwisie|po naprawie",
+    re.IGNORECASE)
+_FRESH_CB_NOT_RE = re.compile(    # a booking, money, or another car is no comeback hold
+    r"\b(?:how much|price|quote|invoice|receipt|vat|pay|paid|cash|card|revolut|book\w*|appointment|available"
+    r"|what day|which day|can i (?:come|bring|drop)|wife'?s|husband'?s|son'?s|daughter'?s|other car|second car"
+    r"|another car|my other)\b", re.IGNORECASE)
+_FRESH_CB_BOOK_RE = re.compile(
+    r"\b(?:book\w*|appointment|what day|which day|can i (?:come|bring|drop)|another car|other car|second car"
+    r"|cancel\w*|change|move|reschedul\w*|ready|open|close[sd]?|hours|what time|when can|tomorrow|bring|drop|come in"
+    r"|pop in|collect\w*|how much|price|invoice|receipt|pay|paid)\b", re.IGNORECASE)
+FRESH_COMEBACK_MSG = {
+    "en": "Sorry about that! As this came up right after your visit, I've passed it to the team as a priority — "
+          "they'll get back to you here about it, so there's no need to book a new day.",
+    "ro": "Ne pare rău! Fiindcă a apărut imediat după vizita la noi, am transmis-o echipei ca prioritate — vă vor "
+          "răspunde aici, așa că nu e nevoie să faceți o programare nouă.",
+    "ru": "Извините за это! Так как это появилось сразу после визита к нам, я передал это команде как приоритет — "
+          "вам ответят здесь, так что новую запись делать не нужно.",
+    "lt": "Atsiprašome! Kadangi tai atsirado iškart po apsilankymo pas mus, perdaviau komandai kaip prioritetą — jie "
+          "atsakys čia, tad naujai registruotis nereikia.",
+    "pl": "Przepraszamy! Ponieważ pojawiło się to zaraz po wizycie u nas, przekazałem to zespołowi jako priorytet — "
+          "odpowiedzą tutaj, więc nie trzeba umawiać nowego terminu.",
+}
+FRESH_COMEBACK_AGAIN_MSG = {
+    "en": "The team has this as a priority and will reply here 👍",
+    "ro": "Echipa are asta ca prioritate și vă răspunde aici 👍",
+    "ru": "Команда занимается этим в приоритете и ответит здесь 👍",
+    "lt": "Komanda tai sprendžia prioritetine tvarka ir atsakys čia 👍",
+    "pl": "Zespół zajmuje się tym priorytetowo i odpowie tutaj 👍",
+}
+# Owner 16 Dec 2026 (his words, condensed): oil level a small bit too high after a service happens - most cars have no
+# dipstick now, the computer measures it and after ~20 km it shows "too much" when 100-200 ml over. "It's no problem to
+# drive ... say sorry, it's not a big deal, come back to the garage nearest day and we'll sort that in 10 minutes."
+# Only for TOO HIGH - never when any of their last messages speaks of low oil, a leak, pressure, temperature or smoke.
+_OIL_HIGH_RE = re.compile(
+    r"\boil (?:level )?(?:is |was |looks |shows |seems )?(?:a (?:small |little )?bit |slightly |little )?(?:too high"
+    r"|high|too much|over(?:\s+the)?\s+max\w*|above (?:the )?max\w*|over ?fill\w*)"
+    r"|\b(?:over ?fill\w*|too much oil|excess oil)\b"
+    r"|\bdipstick\b[^.?!\n]{0,60}\bover\b[^.?!\n]{0,25}\bmax"
+    r"|\boil level\b[^.?!\n]{0,30}\b(?:too high|high|too much|over (?:the )?max\w*)\b"
+    r"|prea mult ulei|nivel(?:ul)? (?:de )?ulei\w*[^.?!\n]{0,20}(?:peste max|prea mult|prea ridicat|ridicat)"
+    r"|много масла|перелив"
+    r"|уровень масла[^.?!\n]{0,20}(?:высок|выше)|per daug alyvos",
+    re.IGNORECASE)
+_OIL_UNSAFE_RE = re.compile(
+    r"\b(?:low|lack|empty|minimum|min\b|top ?up|leak\w*|drip\w*|pressure|temp\w*|hot|overheat\w*|milky|smok\w*"
+    r"|steam|burn\w*|red (?:light|oil)|stall\w*|knock\w*|loss|losing|no oil|dropp(?:ed|ing)|drops|went down|gone down|disappear\w*|using|us(?:es|ed)"
+    r"|consum\w*|gone|ground|floor|spill\w*|on the engine|engine bay|rattl\w*|vibrat\w*|shak\w*|misfir\w*|limp"
+    r"|power|noise|won'?t start|not start\w*|cut(?:s|ting)? out|died|grey|gray|white|water|coolant)"
+    r"|puțin|putin|scăzut|scazut|\bmic\b|lipsă|lipsa|scurge|presiune|temperatur|fum|мало|низк|теч|давлен|температур|дым"
+    r"|mało|malo|wyciek|niski|mažai|bėga|teka|žemas",
+    re.IGNORECASE)
+OIL_HIGH_MSG = {
+    "en": "Sorry about that — it's not a big deal and it happens sometimes, even on new cars. Most cars now measure "
+          "the oil electronically, and after about 20 km of driving the computer can show the level a small bit too "
+          "high (100-200 ml over). It's no problem to drive the car like that. Just come back to the garage on the "
+          "nearest day that suits you and we'll sort it in about 10 minutes.",
+    "ro": "Ne pare rău — nu e nimic grav și se mai întâmplă, chiar și la mașinile noi. Majoritatea mașinilor măsoară "
+          "acum uleiul electronic, iar după aproximativ 20 km computerul poate arăta nivelul puțin prea ridicat "
+          "(100-200 ml peste). Puteți conduce mașina fără nicio problemă. Veniți înapoi la service în cea mai "
+          "apropiată zi care vă convine și rezolvăm în aproximativ 10 minute.",
+    "ru": "Извините — ничего страшного, такое иногда бывает, даже на новых машинах. Сейчас большинство машин измеряют "
+          "масло электроникой, и примерно через 20 км компьютер может показать уровень чуть выше нормы (на 100-200 мл). "
+          "Ездить так можно без проблем. Просто заезжайте к нам в ближайший удобный день, и мы всё исправим примерно "
+          "за 10 минут.",
+    "lt": "Atsiprašome — tai nieko baisaus, taip kartais nutinka net ir naujiems automobiliams. Dauguma automobilių dabar "
+          "alyvą matuoja elektroniškai, ir po maždaug 20 km kompiuteris gali rodyti lygį šiek tiek per aukštą "
+          "(100-200 ml per daug). Važiuoti taip galima be problemų. Tiesiog atvažiuokite į servisą artimiausią jums "
+          "patogią dieną ir sutvarkysime per maždaug 10 minučių.",
+    "pl": "Przepraszamy — to nic poważnego i zdarza się czasem, nawet w nowych autach. Większość aut mierzy teraz olej "
+          "elektronicznie i po ok. 20 km komputer może pokazać poziom odrobinę za wysoki (100-200 ml ponad). Można "
+          "spokojnie tak jeździć. Wystarczy wrócić do warsztatu w najbliższy pasujący dzień, a załatwimy to w około "
+          "10 minut.",
+}
+
+
+def _cb_clean(text: str) -> str:
+    """The customer's own words: no [placeholders], no file names."""
+    t = re.sub(r"\[[^\]]*\]", " ", text or "")
+    return re.sub(r"\S+\.(?:pdf|jpe?g|png|heic|mp4|mov|docx?)\b", " ", t, flags=re.IGNORECASE)
+
+
+def _oil_high(user: str, text: str) -> bool:
+    """Oil a bit too HIGH, and none of their messages of the last 24 h speaks of anything unsafe."""
+    if not _OIL_HIGH_RE.search(text or ""):
+        return False
+    recent = [text or ""] + [_cb_clean(m) for m in _recent_customer_messages(user, limit=25, hours=24)]
+    return not any(_OIL_UNSAFE_RE.search(m) for m in recent)
+
+
+_CB_READY_WHY = "a colleague told them it was ready"
+
+
+def _just_collected(user: str, days: float = 3) -> str:
+    """'' or why the car was with us in the last `days` days: a colleague's "ready" message, or a diary row for a
+    service / repair dated in that time but before today."""
+    try:
+        today = now_local().date()
+        since = (today - timedelta(days=days)).isoformat()
+        tail = "".join(c for c in user if c.isdigit())[-9:]
+        with closing(db()) as conn:
+            staff = conn.execute("SELECT content FROM messages WHERE wa_user = ? AND role = 'staff' AND ts >= ?"
+                                 " ORDER BY ts DESC LIMIT 40", (user, time.time() - days * 86400)).fetchall()
+            rows = conn.execute("SELECT date, phone, need FROM bookings WHERE date >= ? AND date < ?",
+                                (since, today.isoformat())).fetchall()
+        if any(is_real_staff_text(c or "") and _is_staff_ready(c or "") for (c,) in staff):
+            return _CB_READY_WHY
+        for d, ph, need in rows:
+            p = "".join(c for c in (ph or "") if c.isdigit())
+            if tail and len(p) >= 9 and p[-9:] == tail and not re.search(r"\bnct\b|pre[\s-]?nct|cvrt|check",
+                                                                           need or "", re.IGNORECASE):
+                return f"in the diary on {d} ({(need or '')[:40]})"
+        return ""
+    except Exception:
+        log.exception("_just_collected failed for %s", user)
+        return ""
+
+
+def _cb_guess(t: str) -> str:
+    code = _guess_lang_code(t)
+    if code == "en" and _RO_PLAIN_RE.search(t):
+        return "ro"
+    if code in ("en", "lt") and _PL_PLAIN_RE.search(t):
+        return "pl"
+    return code
+
+
+def _cb_lang(user: str, text: str) -> str:
+    words = _cb_clean(text)
+    if len(re.findall(r"[^\W\d_]{2,}", words)) >= 3:
+        return _cb_guess(words)
+    recent = " ".join(_cb_clean(m) for m in _recent_customer_messages(user, limit=4, hours=24))
+    if len(re.findall(r"[^\W\d_]{2,}", recent)) >= 3:
+        return _cb_guess(recent)     # a short "ok" keeps the language of their last real words
+    return _chat_lang(user)
+
+
+def fresh_comeback_reply(user: str, text: str) -> str:
+    """The holding reply when the customer reports a problem right after a visit ('' = the normal reply)."""
+    if not FRESH_COMEBACK or (OWNER_WHATSAPP and user == OWNER_WHATSAPP):
+        return ""
+    try:
+        key = f"fresh_comeback:{user}"
+        newest = _cb_clean(text)
+        now = time.time()
+        try:
+            started, said = (float(x) for x in (get_setting(key) or "0,0").split(","))
+        except ValueError:
+            started, said = 0.0, 0.0
+        if started and now - started < 24 * 3600:
+            with closing(db()) as conn:
+                staff = conn.execute("SELECT content FROM messages WHERE wa_user = ? AND role = 'staff' AND ts > ?",
+                                     (user, started)).fetchall()
+            if any(is_real_staff_text(c or "") for (c,) in staff):
+                set_setting(key, "0,0")          # a colleague has it: the bot is back to normal
+                return ""
+            oil_key = f"oil_high_told:{user}:{int(started)}"
+            if _oil_high(user, newest) and not get_setting(oil_key):
+                set_setting(oil_key, "1")
+                table = OIL_HIGH_MSG
+                log.info("Fresh comeback for %s: oil a bit too high - owner's answer sent", user)
+            elif _FRESH_CB_BOOK_RE.search(newest) or _FRESH_CB_NOT_RE.search(newest):
+                return ""                         # a booking, a change, money, hours... go the normal way
+            elif said >= 2:
+                return ""                         # the holding line twice is enough
+            else:
+                table = FRESH_COMEBACK_AGAIN_MSG
+            set_setting(key, f"{started},{said + 1}")
+        else:
+            if _newest_customer_age(user) > 2 * 3600:
+                return ""                         # botresume on an old message: never start a hold
+            oil = _OIL_HIGH_RE.search(newest) and _oil_high(user, newest)
+            if _FRESH_CB_NOT_RE.search(newest):
+                return ""
+            fault = bool(_FRESH_CB_FAULT_RE.search(newest)) or bool(oil)
+            if not fault:
+                return ""
+            why = _just_collected(user)
+            if not (why and (_FRESH_CB_LINK_RE.search(newest) or oil or why == _CB_READY_WHY)):
+                return ""
+            alert_owner(user, "🔁 COMEBACK — problem right after the car was with us",
+                        f"The car was with us lately ({why}) and they now write: “{' '.join(newest.split())[:160]}”. "
+                        "The bot booked no day" + (" and told them a small bit of extra oil is fine to drive on and "
+                        "to come back the nearest day (owner's rule)" if oil else " and gave no safety advice - it "
+                        "told them the team has it as a priority") + ". Please ring or reply to them.",
+                        kind="handover")
+            set_setting(key, f"{now},1")          # only once the team was told
+            if oil:
+                set_setting(f"oil_high_told:{user}:{int(now)}", "1")
+            table = OIL_HIGH_MSG if oil else FRESH_COMEBACK_MSG
+            log.info("Fresh comeback for %s (%s) - %s, team alerted", user, why, "oil answer" if oil else "holding")
+        lang = _cb_lang(user, text)
+        lang = lang if lang in table else "en"
+        return localize_dates(table[lang], lang)
+    except Exception:
+        log.exception("fresh_comeback_reply failed for %s", user)
+        return ""
+
+
 def _finish_reply(user: str, answer: str) -> str:
     """Strip hidden markers, notify the owner, store and return the customer reply."""
+    held = fresh_comeback_reply(user, _newest_customer_text(user))
+    if held:
+        save_message(user, "assistant", held)
+        return held
     raw_answer = answer
     two_check_after = None      # fix3 round 3b (F4 / R3A-2): the two-bookings check, after this reply's cancellation
     # A reply can be cut off mid-marker (token limit), leaving '<<<HANDOVER|reason=…'

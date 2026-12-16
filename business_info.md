@@ -658,6 +658,8 @@ in between 9 and 11am on your chosen day, and we'll message you when it's ready 
 collect." — you MUST tell every customer to drop the car between 9 and 11am.
 (Working hours: Mon–Fri 9–18, Sat 9–14; closed Sundays and bank holidays.)
 
+OIL LEVEL A BIT TOO HIGH AFTER A SERVICE (owner 16 Dec 2026): if a customer says the oil level shows (or the dipstick shows) a small bit too high / over max after we serviced the car, say sorry, and explain it is not a big deal and happens sometimes, even on new cars: most cars now have no dipstick and measure the oil electronically, and after about 20 km the computer can show the level a little too high (100-200 ml over). It is no problem to drive the car like that. Tell them to come back to the garage on the nearest day that suits them and we will sort it in about 10 minutes. Do not book it as a normal job. This is ONLY for oil that is too HIGH - if the oil warning is LOW, or there is a leak or an oil pressure warning, never say it is fine to drive: say you've passed it to the team as a priority.
+
 ## If a customer CANCELS or wants to change their booking (important)
 - Handle a cancellation yourself — do NOT pass it to a colleague and do NOT make them
   ring us. It is a simple thing and they should not have to chase it.
