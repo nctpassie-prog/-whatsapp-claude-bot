@@ -26916,6 +26916,36 @@ MISSED_CALL_TEXT = (
     "But tell me here how I can help: I can answer questions, give prices "
     "and book you in right here in this chat."
 )
+# [16 Dec 2026, owner "fix the missed-call text language too"] Veronica …657 writes Romanian all day and the text-back
+# went to her in English. The text now goes in the language of the customer's own recent words (en when unsure or no
+# words). MISSED_CALL_LANG=0 undoes.
+MISSED_CALL_LANG = os.getenv("MISSED_CALL_LANG", "1") != "0"
+MISSED_CALL_TEXTS = {
+    "ro": "Ne pare rău — eram ocupați și nu am putut răspunde la apel 🙏 Scrieți-mi aici cum vă pot ajuta: răspund "
+          "la întrebări, dau prețuri și vă pot programa chiar aici, în chat.",
+    "ru": "Извините — мы были заняты и не смогли ответить на звонок 🙏 Напишите здесь, чем я могу помочь: отвечу на "
+          "вопросы, подскажу цены и запишу вас прямо в этом чате.",
+    "lt": "Atsiprašome — buvome užimti ir negalėjome atsiliepti 🙏 Parašykite čia, kuo galiu padėti: atsakysiu į "
+          "klausimus, pasakysiu kainas ir užregistruosiu jus čia pat, šiame pokalbyje.",
+    "pl": "Przepraszamy — byliśmy zajęci i nie mogliśmy odebrać 🙏 Napisz tutaj, w czym mogę pomóc: odpowiem na "
+          "pytania, podam ceny i zapiszę Cię na wizytę od razu w tym czacie.",
+}
+
+
+def missed_call_text(digits: str) -> str:
+    """The text-back in the language of the customer's own recent words (30 days); English when unsure."""
+    if not MISSED_CALL_LANG:
+        return MISSED_CALL_TEXT
+    try:
+        with closing(db()) as conn:
+            rows = conn.execute("SELECT content FROM messages WHERE wa_user = ? AND role = 'user' AND ts >= ?"
+                                " ORDER BY ts DESC LIMIT 6", (digits, time.time() - 30 * 86400)).fetchall()
+        words = " ".join(re.sub(r"\[[^\]]*\]", " ", r[0] or "") for r in rows).strip()
+        code = _lang_of(words) if words else "en"
+        return MISSED_CALL_TEXTS.get(code, MISSED_CALL_TEXT)
+    except Exception:
+        log.exception("missed_call_text failed for %s", digits)
+        return MISSED_CALL_TEXT
 # Hang-up text-backs go out from the main 086 line so the reply lands in the
 # number customers already know.
 TEXTBACK_PHONE_ID = os.environ.get("TEXTBACK_PHONE_ID", "335852741443330")
@@ -26974,10 +27004,11 @@ def handle_missed_call(caller: str, arrived_on: str = "", report: bool = True) -
         return "no_window:" + why
     # A Retell hang-up's text-back goes from the line they last wrote on (their window is
     # there), else as before; a WhatsApp call's from the line they called, as before.
+    _mc_text = missed_call_text(digits)
     wamid = o2_sent(send_whatsapp(
-        digits, MISSED_CALL_TEXT,
+        digits, _mc_text,
         phone_id_for_customer(digits) if (CALLER_WINDOW_CHECK and not report) else ""), "textback")
-    save_message(digits, "assistant", o2_saved_text(MISSED_CALL_TEXT, wamid), kind="textback")
+    save_message(digits, "assistant", o2_saved_text(_mc_text, wamid), kind="textback")
     if wamid == "" and report and WA_CALL_WINDOW_CHECK and not again_sent:
         try:
             send_telegram(missed_call_report(digits, "WhatsApp did not take it"))
