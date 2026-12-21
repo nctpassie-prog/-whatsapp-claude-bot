@@ -12344,11 +12344,23 @@ _FALSE_CLOSED_RE = re.compile(
 _FALSE_BACK_RE = re.compile(r"[ \t]+when (?:we|they)(?:'|\u2019| a)?re back\b(?! from)", re.IGNORECASE)
 
 
+# [owner 21 Dec 2026] Garage …880 09:28 "Are there any of your colleagues there?" and …323 14:49 "Do you
+# have time for this today?" got ONLY "We're closed now - we open again tomorrow at 9am. The team will see
+# this here when they're back." while we were open. With nothing else left, it becomes the passed-on line.
+FALSE_CLOSED_PASSED = os.getenv("FALSE_CLOSED_PASSED", "1") == "1"
+FALSE_CLOSED_PASSED_MSG = "I've passed this to the team \u2014 they'll reply here."
+
+
 def no_false_closed(text: str) -> str:
     """While we are OPEN, a sentence saying we're closed goes (only if words are left)."""
     out = _FALSE_BACK_RE.sub("", _FALSE_CLOSED_RE.sub("", text or "")).strip()
-    if out == (text or "").strip() or not reply_has_words(out):
+    if out == (text or "").strip():
         return text
+    if not reply_has_words(out):
+        if not FALSE_CLOSED_PASSED:
+            return text
+        log.info("Reply was only 'we're closed' during opening hours - passed-on line instead")
+        return (FALSE_CLOSED_PASSED_MSG + " " + out).strip()
     log.info("Reply said we were closed during opening hours - sentence removed")
     return out
 
@@ -12399,6 +12411,52 @@ def no_price_range(text: str) -> str:
         return text
 
 
+# [owner 21 Dec 2026] Headlights …890 21 Dec: "the earliest available day ... is Wednesday 06 January
+# 2026" - a day we offer is never last year. A date some months back whose next-year twin is coming up
+# soon, named with a weekday that fits next year, gets next year's number.
+STALE_YEAR_FIX = os.getenv("STALE_YEAR_FIX", "1") == "1"
+_SY_MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september",
+           "october", "november", "december"]
+_SY_WD = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+_SY_MON_RE = "(" + "|".join(m.capitalize() for m in _SY_MONTHS) + ")"
+_STALE_YEAR_RE = re.compile(
+    r"\b(?:(?P<wd>Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+)?(?:the\s+)?"
+    r"(?:(?P<d1>\d{1,2})(?:st|nd|rd|th)?(?:\s+of)?\s+" + _SY_MON_RE.replace("(", "(?P<m1>", 1) +
+    r"|" + _SY_MON_RE.replace("(", "(?P<m2>", 1) + r"\s+(?P<d2>\d{1,2})(?:st|nd|rd|th)?)"
+    r",?\s+(?P<y>20\d\d)\b", re.IGNORECASE)
+
+
+def fix_stale_year(text: str) -> str:
+    if not STALE_YEAR_FIX or not text:
+        return text
+    try:
+        today = now_local().date()
+
+        def one(m):
+            try:
+                mon = _SY_MONTHS.index((m.group("m1") or m.group("m2")).lower()) + 1
+                day = int(m.group("d1") or m.group("d2"))
+                y = int(m.group("y"))
+                old, new = date(y, mon, day), date(y + 1, mon, day)
+            except (ValueError, AttributeError):
+                return m.group(0)
+            if not (old < today - timedelta(days=60) and today <= new <= today + timedelta(days=120)):
+                return m.group(0)
+            wd = m.group("wd")         # only a day we name WITH its weekday (an offer), never a bare past date
+            if not wd or _SY_WD.index(wd.lower()) != new.weekday():
+                return m.group(0)
+            log.info("Stale year in a reply: %r -> %d", m.group(0), y + 1)
+            return m.group(0)[:m.start("y") - m.start()] + str(y + 1) + m.group(0)[m.end("y") - m.start():]
+
+        parts = re.split(r"(<<<.*?>>>)", text, flags=re.S)
+        for i in range(0, len(parts), 2):
+            parts[i] = _STALE_YEAR_RE.sub(one, parts[i])
+        return "".join(parts)
+    except Exception:
+        log.exception("fix_stale_year failed")
+        return text
+
+
 def after_hours_wording(text: str) -> str:
     """When the workshop is closed, swap the model's 'shortly' / 'right back to
     you' / 'straight away' for 'once the team is back in' - never a clock time (Fix 1,
@@ -12407,7 +12465,7 @@ def after_hours_wording(text: str) -> str:
     customer's own arrival gets the opening time, as before Fix 1. Only runs
     outside opening hours - except "open until 6pm today" on a Saturday
     (saturday_hours_wording), which every reply path gets through here."""
-    text = no_price_range(saturday_hours_wording(text))
+    text = fix_stale_year(no_price_range(saturday_hours_wording(text)))
     try:
         line = clock_line()
         if "is CLOSED" not in line:
