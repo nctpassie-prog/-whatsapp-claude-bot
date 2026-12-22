@@ -395,7 +395,12 @@ language as a two-letter code: en (English), ru (Russian), lt (Lithuanian) or ro
 or Moldovan). If unsure, use en. Only output this line once, only AFTER the customer has \
 confirmed, and put nothing after it. If any field is still missing, or the customer has \
 not yet confirmed, do NOT output the line — ask for the missing detail or wait for their \
-confirmation instead. The customer must never see or hear about this line.
+confirmation instead. The customer must never see or hear about this line. \
+A YES THAT COMES WITH A QUESTION IS STILL A YES ("Yes, that's fine. Any idea of cost?"): \
+answer the question AND book in that same reply, with the booking line — never read the \
+booking back a second time when they changed nothing. If the car is ALREADY booked for that \
+day and they add work or a replacement car, read back the WHOLE job once and, after their \
+yes, output the booking line again with everything the car is coming in for in need.
 
 WAITING LIST: if the customer wanted an EARLIER day that was full or not available and \
 they settled for a later date, add one extra field to the booking line: \
@@ -14248,6 +14253,400 @@ def fresh_comeback_reply(user: str, text: str) -> str:
         return ""
 
 
+# ── [22 Dec 2026, owner "fix all three tonight"] ────────────────────────────────────────────────────────────
+# (1) YES_BOOKS: a clear yes to the bot's own read-back books, whatever they ask with it. Ted 171D46050: "Yes. That's
+#     fine. Any idea of cost?" got the price and the SAME read-back again - never booked. Luke VNZ6950: "Yes please.
+#     Will you contact me if..." got an answer and no booking line at all.
+# (2) JOB_UPDATE: more work agreed on a visit already in the diary reaches the diary row, the calendar and the team
+#     (162MH2264: "engine service + automatic gearbox oil service" - "you're booked in" - the row stayed "service").
+# (3) OLD_CHAT_NOTE: the model is told when the chat above is from another time, and a day already gone is never
+#     offered (Peugeot 308, headlights: "Which day suits - 30 September, 1 October...?" on 22 December).
+YES_BOOKS = os.getenv("YES_BOOKS", "1") != "0"
+JOB_UPDATE = os.getenv("JOB_UPDATE", "1") != "0"
+OLD_CHAT_NOTE = os.getenv("OLD_CHAT_NOTE", "1") != "0"
+CALENDAR_SERVICE_COLOUR = "11"   # the calendar colour of a service ("" = this bot has no colour code)
+_YB_MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+              "november", "december"]
+_YB_WDS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+_YB_READ_RE = re.compile(
+    r"\bjust\s+to\s+confirm\b\s*[:,\u2014\u2013-]*\s*(?P<car>[^()\n]{2,60}?)\s*\(\s*(?P<reg>[^()\n]{4,24}?)\s*\)\s*,\s*"
+    r"(?P<need>[^\n]{3,200}?)\s*,\s*drop-?off\s+(?:on\s+)?(?:(?:today|tomorrow),?\s+)?(?P<wd>" + "|".join(_YB_WDS) +
+    r"),?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?\s+(?P<mon>" + "|".join(_YB_MONTHS) + r")\b(?:,?\s+(?P<y>20\d\d))?"
+    r"(?P<tail>[^\n]{0,220}?)\bshall\s+I\s+book\s+(?:you|it)\s+in\b[^\n?]{0,60}\?", re.IGNORECASE)
+_YB_YES_RE = re.compile(
+    r"\W*(?:(?:hi|hello|hey|thanks|thank\s+you|ok|okay|oh)\b[\s,.!]*){0,2}(?:yes|yeah|yep|yup|yea|please\s+do|go\s+ahead"
+    r"|book\s+(?:me|it)\s+in|you\s+can\s+book|that(?:'|\u2019)?s\s+(?:fine|right|correct|perfect|great|grand)|perfect"
+    r"|sounds\s+good|confirmed|correct)\b", re.IGNORECASE)
+# anything that may change the car, the job or the day, or makes the yes depend on something: the model reads it back
+_YB_CHANGE_RE = re.compile(
+    r"\b(?:but|however|unless|except|instead|not|no|nope|don(?:'|\u2019)?t|can(?:'|\u2019)?t|won(?:'|\u2019)?t|isn(?:'|\u2019)?t"
+    r"|wait|hold\s+on|cancel|change|changed|actually|another|other|different|earlier|sooner|later|before|first"
+    r"|also|too|as\s+well|add|plus|and|only|just|provided|depend\w*|as\s+long\s+as|let\s+me|think|maybe|might|rather"
+    r"|today|tomorrow|tonight|mon|tue|wed|thu|fri|sat|sun|(?:mon|tues|wednes|thurs|fri|satur|sun)day|next\s+week"
+    r"|" + "|".join(_YB_MONTHS) + r")\b|\b(?:yes|yeah|yep|book|fine|ok|okay|ahead)\b[^.?!\n]{0,25}\bif\b"
+    r"|\bif\s+(?:it|its|it(?:'|\u2019)s|the\s+price|you|that|we)\b|\d{1,2}(?:st|nd|rd|th)\b|\[", re.IGNORECASE)
+# [review 22 Dec] a list of "no" words can never be complete ("Sounds good, I'll check with my husband"): once the
+# plain yes words are out, only a simple question about the price, contact, time or place may be left.
+_YB_PLAIN_RE = re.compile(
+    r"\b(?:yes|yeah|yep|yup|yea|please|do|go\s+ahead|book\s+(?:me|it)\s+in|you\s+can\s+book|that(?:'|\u2019)?s|that\s+is|all"
+    r"|fine|right|correct|perfect|great|grand|good|sounds|confirmed|confirm|that|works?|suits?|for|me|ok|okay|sure|lovely"
+    r"|cool|brilliant|thanks|thank\s+you|thx|very|much|so|hi|hello|hey|oh|mate|bro|lads?|guys|cheers|see\s+you\s+then"
+    r"|no\s+problem)\b", re.IGNORECASE)
+_YB_ASK_OK_RE = re.compile(
+    r"^\W*(?:and\s+)?(?=(?:any|how|what|whats|what(?:'|\u2019)s|where|will|would|do|does|is|are|can|could)\b)[^?\n]*"
+    r"\b(?:costs?|price|prices|pricing|how\s+much|quote|estimate|contact(?:ed)?|call|ring|text|message|how\s+long|address"
+    r"|located|location|eircode|cash|card|invoice|ready)\b[^?\n]*\?*$", re.IGNORECASE)
+_YB_COND_RE = re.compile(r"\b(?:when|once|assuming|as\s+soon|so\s+long|check\s+with|hang|wrong|mistake|under|over|less|max"
+                         r"|cheaper|approv\w*|decid\w*|insurance|for\s+my|someone|somebody)\b", re.IGNORECASE)
+_YB_REPLY_WAITS_RE = re.compile(r"\?|\btake\s+your\s+time\b|\blet\s+(?:me|us)\s+know\b|\bonce\s+(?:you|they|he|she)\b|\btalk\s+then\b"
+                                r"|\bmove\s+(?:that|it|you)\b|\bchange\s+(?:that|it)\b|\bwhenever\b", re.IGNORECASE)
+
+
+def _yb_plain_yes(said: str) -> bool:
+    """A yes to exactly what we read back, with at most a simple question next to it."""
+    said = re.sub(r"\bwhen\s+(?:it(?:'|\u2019)?s|it\s+is|the\s+car\s+is)\s+(?:ready|done|finished)\b", " ", said or "",
+                  flags=re.IGNORECASE)
+    if len(said) > 300 or not _YB_YES_RE.match(said) or _YB_CHANGE_RE.search(said) or _YB_COND_RE.search(said):
+        return False
+    if re.search(r"\d", said):
+        return False
+    for part in re.findall(r"[^.!?\n,]+[?]*", said):
+        if re.search(r"[^\W_]", _YB_PLAIN_RE.sub(" ", part)) and not _YB_ASK_OK_RE.match(part.strip()):
+            return False
+    return True
+
+
+_YB_NOT_BOOKED_RE = re.compile(
+    r"\bsorry\b|\bunfortunately\b|\bfully\s+booked\b|\b(?:is|are|we(?:'|\u2019)re)\s+(?:full|closed)\b|\bbefore\s+(?:I|we)\s+(?:can\s+)?book\b"
+    r"|\bcould\s+(?:I|you)\b|\bcan\s+you\b|\bwhat(?:'|\u2019)?s\b|\bplease\s+(?:send|let\s+(?:me|us)\s+know)\b"
+    r"|\bcan(?:'|\u2019)?t\b|\bcannot\b|\bnot\s+able\b|\bdon(?:'|\u2019)?t\s+(?:do|take|have)\b|\bcancel", re.IGNORECASE)
+_YB_CAR_RE = re.compile(r"\bwith\s+(?:a|the|our)\s+(?:replacement|courtesy|loan|loaner|spare)\s+car\b", re.IGNORECASE)
+
+
+def _yb_turn(user: str) -> tuple:
+    """(our last message, role, its time, what the customer wrote since) - ('', '', 0, '') when unknown."""
+    with closing(db()) as conn:
+        rows = conn.execute("SELECT role, COALESCE(content, ''), COALESCE(ts, 0) FROM messages WHERE wa_user = ?"
+                            " ORDER BY id DESC LIMIT 15", (user,)).fetchall()
+    said = []
+    for role, content, ts in rows:
+        if role != "user":
+            return content, role, ts, "\n".join(reversed(said))
+        said.append(content)
+    return "", "", 0, ""
+
+
+def _yb_date(m):
+    """The day of a read-back as a date from today on, its weekday agreeing - else None."""
+    try:
+        today = now_local().date()
+        mon, day = _YB_MONTHS.index(m.group("mon").lower()) + 1, int(m.group("day"))
+        d = date(int(m.group("y") or today.year), mon, day)
+        if d < today and not m.group("y"):
+            d = date(today.year + 1, mon, day)
+        return d if d >= today and d.weekday() == _YB_WDS.index(m.group("wd").lower()) else None
+    except (ValueError, AttributeError):
+        return None
+
+
+def confirmed_readback(user: str) -> dict:
+    """The booking they have just said a clear yes to: our last message is the read-back (under two days old) and
+    their answer opens with a yes and changes nothing. {} when there is any doubt."""
+    ours, role, ts, said = _yb_turn(user)
+    if role != "assistant" or not said or time.time() - ts > 2 * 86400:
+        return {}
+    found = list(_YB_READ_RE.finditer(ours))
+    if len(found) != 1 or not _yb_plain_yes(said):
+        return {}
+    m = found[0]
+    d = _yb_date(m)
+    if not d:
+        return {}
+    who = re.search(r"\bunder\s+the\s+name\s+(?:of\s+)?([^.,?\n\u2014\u2013]{2,40})", m.group("tail") or "", re.IGNORECASE)
+    name = who.group(1).strip() if who else ""
+    if not name:
+        with closing(db()) as conn:
+            row = conn.execute("SELECT COALESCE(name, '') FROM customers WHERE wa_number = ?", (user,)).fetchone()
+        name = (row[0] if row else "").strip()
+    return {"name": name, "phone": user, "car": " ".join(m.group("car").split()), "reg": clean_reg(m.group("reg")),
+            "need": " ".join(m.group("need").split()), "time": f"{d:%A %d %B}, 9-11am", "date": d.isoformat(),
+            "lang": "en"}
+
+
+def yes_books(user: str, answer: str, booking, raw: str) -> tuple:
+    """(answer, booking): their clear yes to our read-back is a booking. The model's own booking line is kept when it
+    wrote one; the question asked a second time comes out and the confirmation goes in. Every gate still runs after."""
+    if not YES_BOOKS:
+        return answer, booking
+    try:
+        rb = confirmed_readback(user)
+        if not rb or (booking and (booking.get("date") or "").strip() != rb["date"]):
+            return answer, booking
+        text = answer or ""
+        again = list(_YB_READ_RE.finditer(text))
+        for m in again:
+            d, reg = _yb_date(m), clean_reg(m.group("reg"))
+            if not d or d.isoformat() != rb["date"] or (reg and rb["reg"] and reg != rb["reg"]):
+                return answer, booking                      # another day or car: their yes was not for that
+        asks = bool(again) or bool(_READBACK_ASK_RE.search(text))
+        rest = _YB_READ_RE.sub("", text)
+        if booking and not asks:
+            return answer, booking
+        if not booking:
+            if "<<<CANCEL" in raw or (not asks and "<<<HANDOVER" in raw):
+                return answer, booking
+            if _YB_NOT_BOOKED_RE.search(rest) or (not asks and _YB_REPLY_WAITS_RE.search(rest)):
+                return answer, booking
+            for w, dd in re.findall(r"\b(" + "|".join(_YB_WDS) + r")\b(?:\s+(\d{1,2}))?", rest, flags=re.IGNORECASE):
+                d = date.fromisoformat(rb["date"])
+                if _YB_WDS.index(w.lower()) != d.weekday() or (dd and int(dd) != d.day):
+                    return answer, booking                  # it talks of another day
+            if not text.strip():
+                return answer, booking
+            booking = dict(rb)
+        kept = [" ".join(s for s in re.split(r"(?<=[.!?])[ \t]+", ln) if not _READBACK_ASK_RE.search(s))
+                for ln in rest.split("\n")]
+        rest = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+        if not _READBACK_DONE_RE.search(rest):
+            d = date.fromisoformat(rb["date"])
+            line = (f"You're booked in! Please bring the car in between 9 and 11am on {d:%A} {d.day} {d:%B}, and we'll "
+                    "message you when it's ready to collect.")
+            cut = rest.find("<<<")             # before any hidden note, never after it
+            rest = (rest[:cut].rstrip() + "\n\n" + line + "\n" + rest[cut:] if cut >= 0 else rest + "\n\n" + line).strip()
+        log.info("Yes to the read-back books %s for %s (%s)", rb["date"], user, "asked again" if asks else "no line")
+        return rest, booking
+    except Exception:
+        log.exception("yes_books failed for %s", user)
+        return answer, booking
+
+
+def readback_extras(user: str) -> str:
+    """'courtesy car needed' when the read-back they said yes to had a replacement car in it."""
+    try:
+        if not confirmed_readback(user):        # "yes but I don't need the replacement car"
+            return ""
+        m = _YB_READ_RE.search(_yb_turn(user)[0])
+        return "courtesy car needed" if m and _YB_CAR_RE.search(m.group("tail") or "") else ""
+    except Exception:
+        log.exception("readback_extras failed for %s", user)
+        return ""
+
+
+def _agreed_words(text: str) -> set:
+    out = set()
+    for w in re.findall(r"[^\W_]+", (text or "").lower()):
+        if len(w) > 2 and w not in ("the", "and", "for", "with", "included", "free", "please", "unknown", "needed"):
+            out.add(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    return out
+
+
+def merge_jobs(old: str, new: str) -> str:
+    """The diary's job with the newly agreed work in it. Nothing the diary already lists is ever lost."""
+    old, new = " ".join((old or "").split()), " ".join((new or "").split())
+    ow, nw = _agreed_words(old), _agreed_words(new)
+    if not nw or nw <= ow:
+        return old
+    if ow <= nw:
+        return new[:220]
+    items = [i.strip(" ,") for i in re.split(r"\s*\+\s*|,\s+(?![^(]*\))", old) if i.strip(" ,")]
+    for it in re.split(r"\s*\+\s*|,\s+(?![^(]*\))", new):
+        it, iw = it.strip(" ,"), _agreed_words(it)
+        if not iw or iw <= _agreed_words(" ".join(items)) or re.match(r"(?:no|not|without)\b", it, re.IGNORECASE):
+            continue
+        items = [x for x in items if not _agreed_words(x) <= iw] + [it]
+    out = " + ".join(items)
+    return out if len(out) <= 300 else old
+
+
+def _calendar_job_update(event_id: str, need: str) -> None:
+    """Put the new job on the visit's calendar entry (its Need line only - the team's own notes stay). Never raises."""
+    try:
+        if not event_id or not calendar_enabled():
+            return
+        token = _google_access_token("calendar")
+        if not token:
+            return
+        url = (f"https://www.googleapis.com/calendar/v3/calendars/{quote(GOOGLE_CALENDAR_ID)}/events/"
+               f"{quote(event_id)}")
+        head = {"Authorization": f"Bearer {token}"}
+        r = httpx.get(url, headers=head, timeout=30)
+        if r.status_code >= 300:
+            log.warning("Calendar job update: could not read the entry (%s)", r.status_code)
+            return
+        desc = r.json().get("description") or ""
+        new, n = re.subn(r"(?m)^Need:.*$", lambda _m: f"Need: {need}", desc, count=1)
+        body = {"description": new if n else (desc + f"\nNeed: {need}").strip()}
+        if CALENDAR_SERVICE_COLOUR and "service" in need.lower():
+            body["colorId"] = CALENDAR_SERVICE_COLOUR
+        r = httpx.patch(url, headers=head, json=body, timeout=30)
+        if r.status_code >= 300:
+            log.warning("Calendar job update failed: %s", r.status_code)
+    except Exception:
+        log.exception("Calendar job update failed")
+
+
+def update_booked_job(user: str, booking: dict, answer: str = "") -> str:
+    """More work agreed for a visit already in the diary: the row, the calendar and the team get it. Only right
+    after a question of ours they answered (never a stray repeat of the booking line), only on this car's own row.
+    Returns the reply to send instead when the added work cannot simply go in (a person decides), else "". Never raises."""
+    if not JOB_UPDATE:
+        return ""
+    try:
+        ours, role, _ts, said = _yb_turn(user)
+        if role != "assistant" or "?" not in ours or not said or _READBACK_ASK_RE.search(answer or ""):
+            return ""                       # a reply still asking "Shall I book you in?" has no yes behind it yet
+        if _READBACK_ASK_RE.search(ours):
+            if not confirmed_readback(user):    # "no, leave the timing belt" / "how much is the belt?"
+                return ""
+        elif _chat_lang(user) == "en":
+            return ""
+        iso, reg = (booking.get("date") or "").strip(), clean_reg(booking.get("reg", ""))
+        digits = "".join(c for c in str(user) if c.isdigit())
+        if not iso or len(digits) < 9:
+            return ""
+        with closing(db()) as conn:
+            rows = conn.execute(
+                "SELECT id, COALESCE(need, ''), COALESCE(reg, ''), COALESCE(car, ''), COALESCE(name, ''),"
+                " COALESCE(cal_event_id, '') FROM bookings WHERE date = ? AND"
+                " REPLACE(REPLACE(COALESCE(phone,''),' ',''),'+','') LIKE ?", (iso, "%" + digits[-9:])).fetchall()
+        mine = [r for r in rows if reg and clean_reg(r[2]) == reg]
+        if not mine and len(rows) == 1 and not (reg and clean_reg(rows[0][2])):
+            mine = rows
+        if len(mine) != 1:
+            return ""
+        bid, old, rreg, car, name, event_id = mine[0]
+        new = merge_jobs(old, booking.get("need", ""))
+        if not new or new == " ".join(old.split()):
+            return ""
+        if merge_jobs(old, "courtesy car needed") != new:       # a replacement car alone changes no job
+            why = "a Land Rover repair" if LR_REPAIR_GATE and lr_repair_job(car or booking.get("car", ""), new) else ""
+            why = why or ("that day has no room for this kind of job" if day_full_reason(iso, new)
+                          and (not day_full_reason(iso, old) or (is_hard_job(new) and not is_hard_job(old))) else "")
+            if why:
+                alert_owner(user, "\u26a0\ufe0f Extra work asked on a booking - please confirm it with them",
+                            f"Booked {date.fromisoformat(iso):%A %d %B}: {car} {rreg} - {old}. They now said yes to: {new}. "
+                            f"Not added to the diary: {why}. Please tell them what can be done.", kind="handover")
+                return (f"You're still booked in for {date.fromisoformat(iso):%A} {date.fromisoformat(iso).day} "
+                        f"{date.fromisoformat(iso):%B}. I've passed the extra work to the team - they'll reply here.")
+        with closing(db()) as conn, conn:
+            conn.execute("UPDATE bookings SET need = ? WHERE id = ?", (new, bid))
+        log.info("Job of booking %s on %s updated: %r -> %r", bid, iso, old, new)
+        if event_id:
+            threading.Thread(target=_calendar_job_update, args=(event_id, new), daemon=True).start()
+        send_telegram(f"\U0001f4dd JOB CHANGED on a booking - {date.fromisoformat(iso):%A %d %B}\n"
+                      f"{name or 'no name'} - {car or 'no car'} - {rreg or 'no reg'}\nNow: {new}\nBefore: {old or '-'}\n"
+                      f"\U0001f4ac https://wa.me/{digits}")
+        return ""
+    except Exception:
+        log.exception("update_booked_job failed for %s", user)
+        return ""
+
+
+def unsaved_booking_reply(user: str, booking: dict, answer: str) -> str:
+    """save_booking wrote nothing: fine when this car is in the diary that day already. When it is not (another car of
+    theirs holds the day), nobody would know - the team gets it and the customer is not told it is booked."""
+    if not YES_BOOKS:
+        return answer
+    try:
+        reg, iso = clean_reg(booking.get("reg", "")), (booking.get("date") or "").strip()
+        if not reg or not iso or _READBACK_ASK_RE.search(answer or ""):
+            return answer
+        with closing(db()) as conn:
+            if conn.execute("SELECT 1 FROM bookings WHERE date = ? AND UPPER(TRIM(COALESCE(reg,''))) = ?",
+                            (iso, reg)).fetchone():
+                return answer
+        alert_owner(user, "\u26a0\ufe0f BOOKING NOT SAVED - please add it by hand",
+                    f"{booking.get('name') or 'no name'} - {booking.get('car', '')} {reg} - {booking.get('need', '')} on "
+                    f"{iso}. They said yes, but the diary did not take it (another car of theirs may be in that day).",
+                    kind="handover")
+        log.warning("Booking for %s on %s was not saved - passed to the team", user, iso)
+        return (f"Thanks! I've passed your {clean_car(booking.get('car', '')) or 'car'} ({reg}) to the team to confirm "
+                "that day - they'll reply here." + "".join(re.findall(r"<<<.*?>>>", answer or "", flags=re.S)))
+    except Exception:
+        log.exception("unsaved_booking_reply failed for %s", user)
+        return answer
+
+
+def old_chat_note(user: str) -> str:
+    """For the model: where today's conversation starts, when the messages above it are days old."""
+    if not OLD_CHAT_NOTE:
+        return ""
+    try:
+        with closing(db()) as conn:
+            rows = conn.execute("SELECT COALESCE(ts, 0) FROM messages WHERE wa_user = ? ORDER BY id DESC LIMIT ?",
+                                (user, MAX_HISTORY)).fetchall()
+        ts = [r[0] for r in rows]
+        for i in range(len(ts) - 1):
+            if ts[i] and ts[i + 1] and ts[i] - ts[i + 1] >= 3 * 86400:
+                then = datetime.fromtimestamp(ts[i + 1], tz=now_local().tzinfo)
+                return (f"\n\nOLD CHAT: only the last {i + 1} message(s) belong to the conversation going on now. "
+                        f"Everything before them was written on or before {then:%A} {then.day} {then:%B %Y}, "
+                        f"{int((ts[i] - ts[i + 1]) // 86400)} days earlier. Do not carry on that old question. "
+                        "Any day named back then that is before today has PASSED: never offer it again; a later one counts "
+                        "only if the availability list still has it. Answer "
+                        "what they write now; if they only say hello, say hello and ask how you can help. A new day "
+                        "comes only from the availability list. What they told us about their car still counts, and so "
+                        "does a future booking listed for them.")
+        return ""
+    except Exception:
+        log.exception("old_chat_note failed for %s", user)
+        return ""
+
+
+_PD_RE = re.compile(
+    r"\b(?:(?:" + "|".join(_YB_WDS) + r"),?\s+)?(?:the\s+)?(?:(?P<d1>\d{1,2})(?:st|nd|rd|th)?(?:\s+of)?\s+(?P<m1>"
+    + "|".join(_YB_MONTHS) + r")|(?P<m2>" + "|".join(_YB_MONTHS) + r")\s+(?P<d2>\d{1,2})(?:st|nd|rd|th)?)\b"
+    r"(?:,?\s+(?P<y>20\d\d))?", re.IGNORECASE)
+_PD_OFFER_RE = re.compile(
+    r"\b(?:which|what)\s+day\b|\bworks?\s+(?:best|for\s+you)\b|\bsuits?\b|\bshall\s+I\s+book\b|\bfit\s+you\s+in\b"
+    r"|\bbook\s+you\s+in\b|\bdrop-?off\b|\bwe\s+(?:have|do\s+have)\s+(?:space|room|availability|a\s+slot)\b|\bearliest\b"
+    r"|\bavailable\b|\bcould\s+you\s+(?:bring|drop)\b", re.IGNORECASE)
+_PD_PAST_RE = re.compile(r"\b(?:was|were|had|did|since|last|ago|brought|dropped|came|collected|quoted?|invoiced?|dated|passed"
+                         r"|expir\w*|ran\s+out|due|gone|stands?|still|until|failed|from"
+                         r"|you(?:'|\u2019)re\s+booked)\b", re.IGNORECASE)
+
+
+def _pd_gone(m) -> bool:
+    try:
+        today = now_local().date()
+        mon = _YB_MONTHS.index((m.group("m1") or m.group("m2")).lower()) + 1
+        day = int(m.group("d1") or m.group("d2"))
+        if m.group("y"):
+            return date(int(m.group("y")), mon, day) < today
+        return date(today.year, mon, day) < today and date(today.year + 1, mon, day) > today + timedelta(days=120)
+    except ValueError:
+        return False
+
+
+def no_past_offer(user: str, answer: str) -> str:
+    """A sentence offering only days already gone comes out of the reply (the net under old_chat_note)."""
+    if not OLD_CHAT_NOTE or not answer:
+        return answer
+    try:
+        if not old_chat_note(user):             # only a chat picked up again after days can hold a day gone by
+            return answer
+        out, cut = [], False
+        for ln in answer.split("\n"):
+            keep = []
+            for s in re.split(r"(?<=[.!?])[ \t]+", ln):
+                days = list(_PD_RE.finditer(s))
+                if (days and all(_pd_gone(m) for m in days) and _PD_OFFER_RE.search(s) and not _PD_PAST_RE.search(s)):
+                    cut = True
+                    continue
+                keep.append(s)
+            out.append(" ".join(keep))
+        if not cut:
+            return answer
+        text = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+        log.warning("Offer of a day already gone taken out of a reply to %s: %r", user, answer[:200])
+        if "?" not in text:
+            text = (text + " How can we help you today?").strip()
+        return text
+    except Exception:
+        log.exception("no_past_offer failed for %s", user)
+        return answer
+
+
 def _finish_reply(user: str, answer: str) -> str:
     """Strip hidden markers, notify the owner, store and return the customer reply."""
     held = fresh_comeback_reply(user, _newest_customer_text(user))
@@ -14276,6 +14675,9 @@ def _finish_reply(user: str, answer: str) -> str:
     answer = no_invented_ready(user, answer)     # [thu29 item 6]
     answer, booking = process_booking(answer)
     is_owner = bool(OWNER_WHATSAPP) and user == OWNER_WHATSAPP
+    if not is_owner:
+        answer, booking = yes_books(user, answer, booking, raw_answer)   # [22 Dec 2026] a clear yes books
+        answer = no_past_offer(user, answer)                             # ...and a day gone is never offered
     # [22 Nov 2026] The marker came WITH the read-back question (Avensis 09KE3355, 17 Nov: "Just to confirm: ...
     # drop-off Friday 27 November ... Shall I book you in?" + <<<BOOKING>>> -> row 753 at 15:23, the customer never
     # said yes to it and went elsewhere). A reply still asking to book is not a booking: the question goes out, the
@@ -14488,10 +14890,18 @@ def _finish_reply(user: str, answer: str) -> str:
             except Exception:
                 log.exception("Weekday cross-check failed for %s", user)
         is_new = True
+        if not is_owner:
+            _extra = readback_extras(user)     # [22 Dec 2026] the replacement car they were promised
+            if _extra and "courtesy car" not in (booking.get("need") or "").lower():
+                booking["need"] = ((booking.get("need") or "") + " + " + _extra).strip(" +")
+            if already_booked:
+                answer = update_booked_job(user, booking, answer) or answer
         try:
             is_new = save_booking(booking)
         except Exception:
             log.exception("Failed to save booking")
+        if not is_owner and not is_new:
+            answer = unsaved_booking_reply(user, booking, answer)    # [22 Dec 2026] never "you're booked" with no row
         if is_owner and not is_new and booking.get("refused") == "bank_holiday":
             # The owner's own booking for a bank holiday: save_booking refused it (and
             # told him on Telegram), so his reply must not say it was added. Any other
@@ -14857,7 +15267,7 @@ def ask_claude(user: str, text: str, transcript_note: str = "") -> str:
     if OWNER_WHATSAPP and user == OWNER_WHATSAPP:
         dynamic += OWNER_HINT
     else:
-        dynamic += contact_hint(user) + customer_context(user) + team_status_note(user) + no_words_lang_hint(user)
+        dynamic += contact_hint(user) + customer_context(user) + team_status_note(user) + no_words_lang_hint(user) + old_chat_note(user)
         if len(messages) <= 1 and len(_WORD_RE_WELCOME.findall(text or "")) <= 4:
             # first message, and only a greeting or a few words (22 Nov 2026: Gemini answered "my xenon bulb
             # is flickering on a 2012 passat" with the welcome line and nothing else)
@@ -14873,7 +15283,7 @@ def ask_claude_image(user: str, images: list, caption: str) -> str:
     save_message(user, "user", (label + " " + note).strip())
     history = get_history(user)
     dynamic = (availability_block() + contact_hint(user) + customer_context(user) + team_status_note(user)
-               + no_words_lang_hint(user))
+               + no_words_lang_hint(user) + old_chat_note(user))
     if len(history) <= 1:
         dynamic += WELCOME_HINT
     system_prompt = (load_system_prompt(), dynamic)
@@ -14902,7 +15312,7 @@ def ask_claude_pdf(user: str, pdf_b64: str, caption: str, filename: str = "") ->
                  ("[Customer sent a document] " + (filename or "") + " " + note).strip())
     history = get_history(user)
     dynamic = (availability_block() + contact_hint(user) + customer_context(user) + team_status_note(user)
-               + no_words_lang_hint(user))
+               + no_words_lang_hint(user) + old_chat_note(user))
     if len(history) <= 1:
         dynamic += WELCOME_HINT
     system_prompt = (load_system_prompt(), dynamic)
@@ -27328,7 +27738,7 @@ def ask_gemini_video(user: str, b64: str, mime: str, caption: str) -> str:
     note = (caption or "").strip()
     history = get_history(user)
     dynamic = (availability_block() + contact_hint(user) + customer_context(user) + team_status_note(user)
-               + no_words_lang_hint(user))
+               + no_words_lang_hint(user) + old_chat_note(user))
     if not history:
         dynamic += WELCOME_HINT
     prompt_text = (
