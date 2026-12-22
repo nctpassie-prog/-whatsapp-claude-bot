@@ -828,9 +828,12 @@ def create_calendar_event(fields: dict) -> bool:
                 try:
                     with closing(db()) as conn, conn:
                         conn.execute(
+                            # A blank reg (or phone) matches nothing: it used to match every blank-reg
+                            # row that day, so one customer's cancel deleted another's event (22 Dec 2026).
                             "UPDATE bookings SET cal_event_id = ? WHERE date = ? AND "
-                            "(UPPER(TRIM(COALESCE(reg,''))) = ? OR phone = ?)",
-                            (event_id, date_str, reg, fields.get("phone", "")))
+                            "((? <> '' AND UPPER(TRIM(COALESCE(reg,''))) = ?) OR (? <> '' AND phone = ?))",
+                            (event_id, date_str, reg, reg, fields.get("phone", "") or "",
+                             fields.get("phone", "") or ""))
                 except Exception:
                     log.exception("Could not store calendar event id")
             return event_id or True
@@ -1693,6 +1696,13 @@ def settle_waitlist_after_booking(fields: dict) -> None:
         # waitlisted car's booking.
         new_reg = clean_reg(fields.get("reg", ""))
         if wreg and new_reg and clean_reg(wreg) != new_reg:
+            return
+        if fields.get("reg_unclear"):
+            # Phone booking whose reg was not caught (22 Dec 2026): it may be another car, so nothing is
+            # cancelled - a person checks.
+            send_telegram(f"📋 {customer_label(phone)} booked {new_date} by phone, but the reg was not caught. "
+                          f"They also have a booking on {old_date} ({wreg or 'no reg'}). Same car? Then please "
+                          f"take {old_date} out of the diary. Another car? Leave both.")
             return
         with closing(db()) as conn, conn:
             conn.execute("UPDATE waitlist SET status='done' WHERE id = ?", (wid,))
@@ -27710,6 +27720,16 @@ def voice_job_mismatch(caller: str, call_id: str, need: str) -> str:
         return ""
 
 
+VOICE_UNCLEAR_BOOK = os.getenv("VOICE_UNCLEAR_BOOK", "1") != "0"
+_VOICE_UNCLEAR_RE = re.compile(r"\W*(?:unclear|not clear)\b.*", re.I | re.S)
+
+
+def voice_unclear(value: str, phone: str) -> bool:
+    """The phone agent says it could not make out this field (car or reg) after asking twice. Never without a
+    number to reach the caller on: such a booking could not be confirmed by anyone."""
+    return bool(VOICE_UNCLEAR_BOOK and len(phone or "") >= 9 and _VOICE_UNCLEAR_RE.fullmatch(value or ""))
+
+
 @app.post("/retell/fn")
 async def retell_function(request: Request):
     """Retell custom-function webhook: one endpoint, dispatch on the function name."""
@@ -27834,9 +27854,17 @@ async def retell_function(request: Request):
             return {"booked": False, "reason": "that day is fully booked — pick from check_availability"}
         # Owner's rule: NEVER finalize a booking without both the car make/model
         # AND the registration — ask the caller for whichever is still missing.
-        if not clean_car(fields["car"]):
+        # Owner 22 Dec 2026 ("yes" to: book the agreed day anyway when the car was not caught on the call): the
+        # agent says "unclear" after asking twice. The day is kept with that field BLANK - the written confirmation,
+        # the read-back task and the evening reg check already ask for a blank car or reg. Only with a caller number.
+        _no_car, _no_reg = voice_unclear(fields["car"], fields["phone"]), voice_unclear(fields["reg"], fields["phone"])
+        if _no_car:
+            fields["car"] = ""
+        elif not clean_car(fields["car"]) or _VOICE_UNCLEAR_RE.fullmatch(fields["car"]):
             return {"booked": False, "reason": "still need the car make and model before I can book this"}
-        if not clean_reg(fields["reg"]):
+        if _no_reg:
+            fields["reg"], fields["reg_unclear"] = "", True   # settle_waitlist_after_booking: cancel nothing
+        elif not clean_reg(fields["reg"]):
             return {"booked": False, "reason": "still need the car registration number before I can book this"}
         _said = voice_job_mismatch(caller, str(call.get("call_id") or ""), fields["need"])
         if _said:
@@ -27971,6 +27999,8 @@ async def retell_function(request: Request):
                               + ("\n⚠️ The calendar did NOT take it - please add it by hand"
                                  if voice_cal_missed else ""))
             confirm = "Booked. Drop-off between 9 and 11am."
+            if _no_car or _no_reg:
+                confirm += " Also tell them: the team will check the car details with them before the day."
             if fields["wanted"]:
                 # O2: no channel or person promised. A caller who has not written to us
                 # cannot be messaged when a slot frees (offer_freed_slot then tells staff
