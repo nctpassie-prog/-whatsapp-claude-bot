@@ -6265,7 +6265,7 @@ def availability_block() -> str:
                   f"{(today - timedelta(days=today.weekday())).strftime('%d %B')}. "
                   "When you say a day name with a date, it MUST match this calendar and "
                   "the availability list — never compute weekdays yourself. "
-                  + clock_line())
+                  + clock_line() + reopen_note(today))
     opening_note = ""
     if opens and opens > today:
         opening_note = ("\n\nIMPORTANT: we are taking bookings from "
@@ -14647,6 +14647,91 @@ def no_past_offer(user: str, answer: str) -> str:
         return answer
 
 
+def closed_runs(today, days: int = 45) -> list:
+    """[(first closed day, last closed day, day we open again)] for each stretch of shut days with a bank holiday in
+    it, from `today` on. Christmas 2026: (24 Dec, 3 Jan, 4 Jan)."""
+    out, i = [], 0
+    while i < days:
+        d = today + timedelta(days=i)
+        if hours_on(d):
+            i += 1
+            continue
+        end = d
+        while not hours_on(end + timedelta(days=1)) and (end - d).days < 30:
+            end += timedelta(days=1)
+        if any(bank_holiday_name(d + timedelta(days=k)) for k in range((end - d).days + 1)):
+            out.append((d, end, end + timedelta(days=1)))
+        i = (end - today).days + 1
+    return out
+
+
+def _day_words(d) -> str:
+    return f"{d:%A} {d.day} {d:%B}"
+
+
+def reopen_note(today) -> str:
+    """[owner 23 Dec 2026] "Are you open on 28 December?" -> "we open again on Monday 11 January": that is the first
+    day with room for a NEW booking, not the day we are back (Monday 4 January). The day is worked out here."""
+    runs = [r for r in closed_runs(today) if r[1] > r[0]]
+    if not runs:
+        return ""
+    said = "; ".join(f"closed from {_day_words(a)} to {_day_words(b)}, OPEN AGAIN on {_day_words(c)} at "
+                     f"{_hour_label(hours_on(c)[0])}" for a, b, c in runs)
+    return (f" WHEN WE ARE BACK: {said}. If asked when we open again after those days, that is the day - never "
+            "give the first day with room for a new booking as the day we open again.")
+
+
+_RO_RE = re.compile(          # only where WE reopen: never a car, a part, a customer, bookings or the NCT centre
+    r"\b(?P<a>we(?:(?:'|\u2019)(?:re|ll)| are| will)? (?:be )?"
+    r"(?:(?:closed\b[^.!?\n]{0,90}?(?:,| -| \u2013| \u2014| and) ?(?:and )?)?(?:re-?open|open(?:ing)? (?:again|back up))"
+    r"|back(?: open)?)(?: again)?(?: at 9(?::00)? ?(?:am)?)? (?:on |from )?)"
+    r"(?P<day>(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day,?\s+)?(?:the\s+)?(?:\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?"
+    r"(?:january|february|march|april|may|june|july|august|september|october|november|december)"
+    r"|(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}"
+    r"(?:st|nd|rd|th)?\b)(?:,?\s+20\d\d)?)(?!\s+(?:for|with|to)\b)", re.IGNORECASE)
+
+
+def _ro_days(text: str) -> list:
+    """The days named in `text`, each as the next such day from today."""
+    today, out = now_local().date(), []
+    for m in _PD_RE.finditer(text or ""):
+        try:
+            mon = _YB_MONTHS.index((m.group("m1") or m.group("m2")).lower()) + 1
+            d = date(today.year, mon, int(m.group("d1") or m.group("d2")))
+            out.append(d if d >= today else d.replace(year=today.year + 1))
+        except ValueError:
+            continue
+    return out
+
+
+def right_reopen_day(asked: str, answer: str) -> str:
+    """The net under reopen_note: "we open again on <day>" where we are back EARLIER than that day after the
+    bank-holiday closing before it gets the real day. Only the mistake seen: the day named is the first
+    day for new bookings (or up to two weeks on). Any other day stays as it is."""
+    try:
+        opens, today = bookings_open_from(), now_local().date()
+        if not answer or not opens or opens <= today:
+            return answer
+        runs = closed_runs(today)
+        shut = [x for x in _ro_days((asked or "") + " \n" + answer) if not hours_on(x)]
+
+        def fix(m):
+            named = _ro_days(m.group("day"))
+            if len(named) != 1:
+                return m.group(0)
+            before = [r for r in runs if r[2] < named[0]]
+            if not before or not opens <= named[0] <= opens + timedelta(days=14):
+                return m.group(0)
+            if any(before[-1][2] < x < named[0] for x in shut):
+                return m.group(0)               # "closed on Sunday 10 January, open again Monday 11 January" is right
+            log.warning("Wrong reopening day put right: %r -> %s", m.group(0), before[-1][2])
+            return m.group("a") + _day_words(before[-1][2])
+        return _RO_RE.sub(fix, answer)
+    except Exception:
+        log.exception("right_reopen_day failed")
+        return answer
+
+
 def _finish_reply(user: str, answer: str) -> str:
     """Strip hidden markers, notify the owner, store and return the customer reply."""
     held = fresh_comeback_reply(user, _newest_customer_text(user))
@@ -14678,6 +14763,7 @@ def _finish_reply(user: str, answer: str) -> str:
     if not is_owner:
         answer, booking = yes_books(user, answer, booking, raw_answer)   # [22 Dec 2026] a clear yes books
         answer = no_past_offer(user, answer)                             # ...and a day gone is never offered
+        answer = right_reopen_day(_newest_customer_text(user), answer)   # ...and the day we are back is the real one
     # [22 Nov 2026] The marker came WITH the read-back question (Avensis 09KE3355, 17 Nov: "Just to confirm: ...
     # drop-off Friday 27 November ... Shall I book you in?" + <<<BOOKING>>> -> row 753 at 15:23, the customer never
     # said yes to it and went elsewhere). A reply still asking to book is not a booking: the question goes out, the
@@ -26690,7 +26776,7 @@ def admin(token: str = Query(""), action: str = Query("status"), date: str = Que
         visible = no_false_checking(after_hours_wording(re.sub(r"<<<.*?>>>", "", raw or "", flags=re.S).strip()))
         # run the real capacity guard too, with the question standing in for the
         # customer's recent words, so a dry run reflects what would actually be sent
-        visible = guard_day_proposal(fake_user, visible, need_hint=q)
+        visible = guard_day_proposal(fake_user, right_reopen_day(q, visible), need_hint=q)
         # [R3 fix, FG-4 / D5] reply = the model's words (Stage A's check); reply_after_net = what the
         # main path's promise safety net makes of them (askbot still skips strip_phone_readback,
         # fix_weekday_mentions and the diary-gap check, so it is not the exact sent text)
@@ -28159,7 +28245,7 @@ async def retell_function(request: Request):
         today = now_local().date()
         return {"today": f"{today.strftime('%A %d %B %Y')}",
                 "open_days": _voice_availability(),
-                "closed_days": closed_days_list(today, BOOK_AHEAD_DAYS),
+                "closed_days": closed_days_list(today, BOOK_AHEAD_DAYS), "reopening": reopen_note(today).strip(),
                 "note": ("Drop-off is mornings 9 to 11am. Closed Sundays and bank "
                          "holidays - a bank holiday is in closed_days: never offer it, and "
                          "if the caller asks for it say we're closed that day for the bank "

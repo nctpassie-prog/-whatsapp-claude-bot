@@ -17,8 +17,8 @@
 - Saturday: 9:00–14:00
 - Sunday and bank holidays: closed (nobody in, no bookings on those days - leaving the car
   the evening before a booking is still fine, see the evening drop-off Q&A). The availability list marks
-  each bank holiday CLOSED. Over Christmas and New Year we are closed only on 25 Dec,
-  26 Dec and 1 Jan (and the Sunday).
+  each bank holiday CLOSED. This Christmas we are closed from Thursday 24 December
+  2026 to Sunday 3 January 2027, and back on Monday 4 January.
 
 ## Services
 - LAND ROVER / RANGE ROVER: we do NOT repair them. On those we only do a service (with
