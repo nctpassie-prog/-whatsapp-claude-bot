@@ -4674,8 +4674,10 @@ def clock_line(now=None) -> str:
             f"is in the building. We open again {when}. So: never give a time for when a "
             "person will reply or call (not 'shortly', 'today', 'this morning', 'first "
             "thing', 'at 9am', 'right away'), never say the team is 'looking into it now', "
-            "never offer a drop-off or an answer 'today', and never tell the customer to ring "
-            "now or offer the phone number as a way to reach someone now. If the customer "
+            "never offer a drop-off or an answer 'today'"
+            + ((" (but if they ask whether we are open today, say yes and the hours; the "
+                "'closed' lines here are about this minute)") if hours and hm < hours[0] else "")
+            + ", and never tell the customer to ring now or offer the phone number as a way to reach someone now. If the customer "
             "needs a PERSON (something you cannot answer or do from the business information: "
             "a status the business information says needs a colleague, a price the team must "
             "work out, a special request the business information does not answer such as an "
@@ -4690,8 +4692,12 @@ def clock_line(now=None) -> str:
             "booking for a future day, our hours, a thank-you or a goodbye) just answer: you "
             f"may say we're closed and open again {when}, but never say anyone will get back "
             "to them. A special request about a future booking is not 'just answer' unless the "
-            "business information answers it. If they ask whether we are open, the answer is NO - say when we open "
-            f"again. Bookings for future days are still fine. {_HOURS_SENTENCE}" + ahead)
+            "business information answers it. "
+            + ((f"If they ask whether we are open NOW, the answer is NO; whether we are open TODAY, the answer is YES, "
+                f"from {_hour_label(hours[0])} to {_hour_label(hours[1])}. ")
+               if hours and hm < hours[0] else
+               "If they ask whether we are open NOW or today, the answer is NO - say when we open again. ")
+            + f"Bookings for future days are still fine. {_HOURS_SENTENCE}" + ahead)
 
 # Owner 11 Nov 2026: every invoice request ALSO goes to this WhatsApp, on top of the
 # accountant number in the invoice_whatsapp setting. INVOICE_WHATSAPP_EXTRA="" turns it off.
@@ -14678,7 +14684,7 @@ def reopen_note(today) -> str:
     said = "; ".join(f"closed from {_day_words(a)} to {_day_words(b)}, OPEN AGAIN on {_day_words(c)} at "
                      f"{_hour_label(hours_on(c)[0])}" for a, b, c in runs)
     return (f" WHEN WE ARE BACK: {said}. If asked when we open again after those days, that is the day - never "
-            "give the first day with room for a new booking as the day we open again.")
+            "give the first day with room for a new booking as the day we open again." + before_closing_note(runs[0]))
 
 
 _RO_RE = re.compile(          # only where WE reopen: never a car, a part, a customer, bookings or the NCT centre
@@ -14704,11 +14710,65 @@ def _ro_days(text: str) -> list:
     return out
 
 
+def next_opening(now=None):
+    """[28 Dec 2026] (day, words) of the next time we open - "today at 9am" / "tomorrow at 9am" / "on Saturday at
+    9am", no date (see clock_line) - or None while we are open."""
+    now = now or now_local()
+    today, hm, hours = now.date(), now.hour + now.minute / 60, hours_on(now.date())
+    if hours and hm < hours[0]:
+        return today, f"today at {_hour_label(hours[0])}"
+    if hours and hm < hours[1]:
+        return None
+    nxt = next_open_day(today)
+    word = "tomorrow" if nxt == today + timedelta(days=1) else f"on {nxt:%A}"
+    return nxt, f"{word} at {_hour_label(hours_on(nxt)[0])}"
+
+
+def before_closing_note(run) -> str:
+    """The night before the last open day (23 Dec 2026, 02:52) "Are you open today?" got "closed now, open again
+    Monday 4 January": the holiday closing had not started, we opened at 9am."""
+    now = now_local()
+    if run[0] <= now.date():
+        return ""
+    nxt = next_opening(now)
+    if nxt and nxt[0] >= run[0]:
+        return ""
+    return (" That closing has NOT started yet, we are open as normal before it: "
+            + (f"we are closed only for the night and open again {nxt[1]}. If you say we're closed now, say we open "
+               f"again {nxt[1]} - never {_day_words(run[2])}." if nxt else "we are open now."))
+
+
+_NO_CLOSED_NOW_RE = re.compile(r"\bclosed (?:right )?(?:now|at the moment|at this time|for the night|tonight)\b"
+                               r"|\b(?:currently|now) closed\b", re.I)
+_NO_HOLIDAY_RE = re.compile(r"\b(?:christmas|x-?mas|new year|holidays?|festive|break|bank holiday)\b", re.I)
+
+
+def _next_opening_first(asked: str, answer: str) -> str:
+    """The net under before_closing_note: "we're closed now, we open again on <the day after a closing that has not
+    started>" gets the real next opening. Not when the holiday or one of its closed days is talked about."""
+    now = now_local()
+    runs = [r for r in closed_runs(now.date()) if r[1] > r[0]]
+    nxt = next_opening(now)
+    if not runs or not nxt or not nxt[0] < runs[0][0] or not _NO_CLOSED_NOW_RE.search(answer or ""):
+        return answer
+    said = (asked or "") + " \n" + answer
+    if _NO_HOLIDAY_RE.search(said) or any(runs[0][0] <= x <= runs[0][1] for x in _ro_days(said)):
+        return answer
+
+    def fix(m):
+        if _ro_days(m.group("day")) != [runs[0][2]]:
+            return m.group(0)
+        log.warning("Reopening day before a closing put right: %r -> %s", m.group(0), nxt[1])
+        return re.sub(r"(?: at 9(?:[:.]00)? ?(?:am)?)? (?:on |from )?$", " ", m.group("a"), flags=re.I) + nxt[1]
+    return re.sub(_RO_RE.pattern + r"(?:,? (?:at|from) 9(?:[:.]00)?(?: ?(?:a\.m\.|am\b)| in the morning)?(?![\d:]))?", fix, answer, flags=re.I)
+
+
 def right_reopen_day(asked: str, answer: str) -> str:
     """The net under reopen_note: "we open again on <day>" where we are back EARLIER than that day after the
     bank-holiday closing before it gets the real day. Only the mistake seen: the day named is the first
     day for new bookings (or up to two weeks on). Any other day stays as it is."""
     try:
+        answer = _next_opening_first(asked, answer)
         opens, today = bookings_open_from(), now_local().date()
         if not answer or not opens or opens <= today:
             return answer
