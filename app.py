@@ -1801,11 +1801,12 @@ def telegram_chat_ids() -> list:
 def telegram_enabled() -> bool:
     return bool(TELEGRAM_BOT_TOKEN and telegram_chat_ids())
 
-def send_telegram(text: str) -> None:
+def send_telegram(text: str) -> bool:
     """Push an alert to the owner's Telegram. Never raises — alerting must not be
     able to break a customer reply."""
     if not telegram_enabled():
-        return
+        return False
+    sent_ok = False
     for chat_id in telegram_chat_ids():
         try:
             r = httpx.post(
@@ -1819,8 +1820,10 @@ def send_telegram(text: str) -> None:
                             chat_id, r.status_code, (r.text or "")[:300])
             else:
                 log.info("Telegram alert delivered to %s", chat_id)
+                sent_ok = True
         except Exception:
             log.exception("Failed to send Telegram alert to %s", chat_id)
+    return sent_ok
 
 def tg_api(method: str, **payload) -> dict:
     """One Telegram Bot API call; returns the JSON reply or {} — never raises."""
@@ -4667,7 +4670,8 @@ def clock_line(now=None) -> str:
             when = (f"tomorrow ({nxt:%A}) morning at {at}" if nxt.weekday() == 5
                     else f"tomorrow morning at {at}")
         else:
-            when = f"on {nxt:%A} morning at {at}"
+            when = (f"on {_day_words(nxt)} at {at}" if (nxt - today).days > 3   # which Monday (29 Dec 2026)
+                    else f"on {nxt:%A} morning at {at}")
     hol = bank_holiday_name(today)
     why = f" all day today for the bank holiday ({hol})" if hol else ""
     return (f"It is now {now.strftime('%H:%M')} on {day} — the workshop is CLOSED{why}. Nobody "
@@ -10883,10 +10887,14 @@ def customer_context(user: str) -> str:
                     ago = f" ({days} day{'s' if days != 1 else ''} ago)"
             except Exception:
                 pass
+            if closed_iso(d) and not staff_wrote_lately(user):
+                continue                 # [29 Dec 2026] closed_day_rows_note says it
             past.append(f"{d}{ago}: {' '.join(x for x in (car, r) if x)} - {need}".strip())
             try:
                 bd = datetime.strptime(d, "%Y-%m-%d").date()
                 if bd >= today and tail and pdigits.endswith(tail):
+                    if bank_holiday_name(bd) and not staff_wrote_lately(user):
+                        continue             # [29 Dec 2026] a closed day: closed_day_rows_note says so
                     upcoming.append(f"{bd.strftime('%A %d %B')}: {' '.join(x for x in (car, r) if x)} - {need}".strip())
             except Exception:
                 pass
@@ -13922,6 +13930,8 @@ _PL_PLAIN_RE = re.compile(r"[ąęłńśźż]|\b(?:dzie[nń]\s+dobry|prosz[eę]|s
 # ever needs a tag like this.
 _STRAY_TAG_RE = re.compile(r"<{1,3}\s*/?\s*(?:passthrough|thinking|thoughts?|answer|reply|response|output|message|final"
                            r"|assistant|user|system|customer)\b[^<>\n]{0,40}>{1,3}", re.IGNORECASE)
+# "</headlightsrepair7@gmail.com>" was a whole reply (h …454, 23 Dec 2026)
+_MAIL_TAG_RE = re.compile(r"<{1,3}\s*/\s*[^<>\s@]+@[^<>\s]+>{1,3}")
 _EMPTY_MARKER_RE = re.compile(r"[ \t]*<{2,3}\s*>{2,3}")
 STRAY_TAG_FIX = os.environ.get("STRAY_TAG_FIX", "1") != "0"
 
@@ -13932,7 +13942,7 @@ def strip_stray_tags(user: str, answer: str) -> str:
     if not STRAY_TAG_FIX or not answer:
         return answer
     try:
-        t = _EMPTY_MARKER_RE.sub("", _STRAY_TAG_RE.sub("", answer))
+        t = _EMPTY_MARKER_RE.sub("", _STRAY_TAG_RE.sub("", _MAIL_TAG_RE.sub("", answer)))
         for r in PROMPT_EXAMPLE_REGS:
             if r in t and example_reg_not_given(user, r):
                 t = re.sub(r"\s*\(\s*" + r + r"\s*\)|\b" + r + r"\b", "", t)
@@ -14675,6 +14685,193 @@ def _day_words(d) -> str:
     return f"{d:%A} {d.day} {d:%B}"
 
 
+def closed_iso(d) -> bool:
+    """Is this diary date (text) today or later, on a day we are closed? A date it cannot read is not."""
+    try:
+        day = date.fromisoformat(str(d or "")[:10])
+        return day >= now_local().date() and bool(bank_holiday_name(day))
+    except ValueError:
+        return False
+
+
+def closed_day_rows(user: str) -> list:
+    """[29 Dec 2026] This customer's own bookings, from today on, that sit on a day we are CLOSED: [(date, car, reg,
+    need)]. Onur (Mazda 3, 231D5551) was booked for 29 December, the day was closed later, and on the 28th the bot
+    told him "your appointment for tomorrow is confirmed"."""
+    tail = "".join(ch for ch in (user or "") if ch.isdigit())[-9:]
+    if len(tail) < 9:
+        return []
+    out = []
+    try:
+        with closing(db()) as conn:
+            rows = conn.execute("SELECT date, car, reg, need, phone FROM bookings WHERE date >= ? ORDER BY date",
+                                (now_local().date().isoformat(),)).fetchall()
+        for d, car, reg, need, phone in rows:
+            if not "".join(ch for ch in (phone or "") if ch.isdigit()).endswith(tail):
+                continue
+            try:
+                day = date.fromisoformat((d or "")[:10])
+            except ValueError:
+                continue
+            if bank_holiday_name(day):
+                out.append((day, car or "", reg or "", need or ""))
+    except Exception:
+        log.exception("closed_day_rows failed for %s", user)
+    return out
+
+
+_SIL_INVITE_RE = re.compile(r"\b(?:tomorrow|today|this week|(?:mon|tues|wednes|thurs|fri|satur)day|\d{1,2}(?:st|nd|rd|th)|pop (?:in|down|over)"
+                            r"|(?:come|call|drop) (?:in|down|over|by)|bring (?:it|the|your)|see (?:you|u|ya)|come at|we(?:'re|’re| are)? (?:here|in|open))\b", re.I)
+_SIL_AWAY_RE = re.compile(r"\b(?:closed?|holidays?|another day|different day|instead|move (?:it|you|your)|after (?:new year|christmas)"
+                          r"|can(?:no|['’])?t|won['’]?t|not (?:in|open|here|possible|available|working)|aren['’]?t (?:in|open|here))\b", re.I)
+
+
+def staff_wrote_lately(user: str, days: int = 3) -> bool:
+    """A colleague invited them in, in this chat, in the last `days` days. On 28 December 2026 the team was in on a
+    closed day and wrote "Pop in tomorrow": a day they agree themselves is never taken back by the bot. The newest
+    line about a day decides: "sorry we are closed tomorrow, can we do Monday 4th?" is no invitation."""
+    try:
+        with closing(db()) as conn:
+            rows = conn.execute("SELECT content FROM messages WHERE wa_user = ? AND role = 'staff' AND ts >= ?"
+                                " ORDER BY id DESC LIMIT 40", (user, time.time() - days * 86400)).fetchall()
+        for (c,) in rows:
+            if is_real_staff_text(c or "") and _SIL_INVITE_RE.search(c or ""):
+                return not _SIL_AWAY_RE.search(c or "")
+        return False
+    except Exception:
+        log.exception("staff_wrote_lately failed for %s", user)
+        return True
+
+
+def closed_day_rows_note(user: str) -> str:
+    """What the model is told about a booking on a closed day (closed_day_rows)."""
+    rows = closed_day_rows(user)
+    if not rows or staff_wrote_lately(user):
+        return ""
+    said = "; ".join(f"{_day_words(d)}: {' '.join(x for x in (car, reg) if x)} - {need}" for d, car, reg, need in rows)
+    back = _day_words(next_open_day(rows[-1][0]))
+    return (f"\n\nTHEIR BOOKING IS ON A DAY WE ARE CLOSED: {said}. The day was closed after they booked: our mistake, "
+            "not theirs. NEVER confirm it, never say \"see you then\" and never tell them to bring the car that day. In "
+            f"your FIRST sentence say sorry, we are closed that day and open again on {back}. Then offer the first free "
+            "day from the availability list. When they agree a new day, MOVE the booking (the hidden CANCEL line for the "
+            "closed day and the booking line for the new one).")
+
+
+_CDR_ASK_RE = re.compile(r"\b(?:confirmed|booked(?: in)?|see you|drop-?off|drop (?:in|it|the car|by)|pop in|come in"
+                         r"|bring (?:it|the car|your car)|we(?:'re|’re| are) open|all set|expect you)\b", re.I)
+# a sentence that turns the day down, or is about leaving the keys early, is no invitation
+_CDR_NOT_RE = re.compile(r"\b(?:closed|fully booked|cancel\w*|can(?:no|['’])t|won['’]t|aren['’]t|isn['’]t|not (?:open|be|in|available|possible|confirmed)"
+                         r"|keys?)\b", re.I)
+_CDR_SKIP_DAY_RE = re.compile(r"(?:\b(?:from|instead of|before|after|until|till|since|than|not|no need|have to (?:be here|come in|do anything))\s+(?:the\s+|your\s+)?"
+                              r"|(?<!pre-)(?<!pre )\bnct\b(?!\s+(?:repairs?|checks?|prep|work|jobs?))[^,;]{0,40})$", re.I)
+_CDR_SENT_RE = re.compile(r"[.!?;\n]+|,?\s+but\s+", re.I)
+_CDR_MON_RE = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)\b", re.I)
+_CDR_NUM_RE = re.compile(r"(?<![\d/€])(\d{1,2})/(\d{1,2})(?:/(?:20)?\d\d)?(?![\d/])")
+_CDR_TMW_RE = re.compile(r"\btomorrow\b", re.I)
+_CDR_KEEP_RE = re.compile(r"<<<(?!BOOKING|CANCEL)[\s\S]*?>>>")
+
+
+def _cdr_long_dates(text: str) -> str:
+    """"29 Dec" and "29/12" written out, so _PD_RE finds them."""
+    months = {m[:3].lower(): m.capitalize() for m in _YB_MONTHS}
+    text = _CDR_MON_RE.sub(lambda m: f"{m.group(1)} {months[m.group(2)[:3].lower()]}", text)     # "1/2 a day" is no date
+    return _CDR_NUM_RE.sub(lambda m: f"{m.group(1)} {_YB_MONTHS[int(m.group(2)) - 1].capitalize()}"
+                           if 1 <= int(m.group(2)) <= 12 and (int(m.group(1)) > 12 or re.search(r"\bon\s+$", text[:m.start()], re.I))
+                           else m.group(0), text)
+
+
+def _invited_closed_day(answer: str, today):
+    """The closed day this reply invites them in on, or None."""
+    for sent in _CDR_SENT_RE.split(_cdr_long_dates(answer)):
+        if not _CDR_ASK_RE.search(sent) or _CDR_NOT_RE.search(sent):
+            continue
+        found = [(m.start(), d) for m in _PD_RE.finditer(sent) for d in _ro_days(m.group(0))]
+        if any(not bank_holiday_name(d) for _at, d in found):
+            continue        # it names an open day too: a move, "see you Monday 4 January, nothing to do tomorrow"
+        found += [(m.start(), today + timedelta(days=1)) for m in _CDR_TMW_RE.finditer(sent)]
+        for at, d in found:
+            if (d - today).days <= 60 and bank_holiday_name(d) and not _CDR_SKIP_DAY_RE.search(sent[:at]):
+                return d
+    return None
+
+
+def closed_day_confirm_net(user: str, answer: str) -> str:
+    """The net under closed_day_rows_note and the clock line: a reply that invites them in on a day we are closed
+    ("your appointment for tomorrow, Tuesday 29 December, is confirmed", "drop in at 9am on Saturday 2 January")
+    gets the plain truth instead; its other hidden markers are kept. Never where a colleague invited them."""
+    try:
+        if not answer or "<<<BOOKING" in answer or "<<<CANCEL" in answer:
+            return answer
+        hit = _invited_closed_day(re.sub(r"<<<[\s\S]*?>>>", "", answer), now_local().date())
+        if not hit or staff_wrote_lately(user):
+            return answer
+        log.warning("Reply to %s invited them in on a closed day (%s) - put right: %r", user, hit, answer[:160])
+        keep = "".join("\n" + m for m in _CDR_KEEP_RE.findall(answer))
+        row = next((r for r in closed_day_rows(user) if r[0] == hit), None)
+        back = _day_words(next_open_day(hit))
+        if not row:
+            return (f"Sorry, we're closed on {_day_words(hit)}. We open again on {back} at 9am. "
+                    "What day after that would suit you?" + keep)
+        try:
+            alert_owner(user, "\U0001F6A8 BOOKED ON A DAY WE'RE CLOSED",
+                        f"CLOSED-DAY BOOKING — {row[1]} {row[2]} is booked on {_day_words(hit)}, when we are closed. "
+                        "The bot asked them for another day; please check it gets moved.", kind="handover")
+        except Exception:
+            log.exception("closed-day booking alert failed for %s", user)
+        return (f"Sorry, we made a mistake with your booking: we're closed on {_day_words(hit)}. We open again on "
+                f"{back} at 9am. What day after that would suit you?" + keep)
+    except Exception:
+        log.exception("closed_day_confirm_net failed for %s", user)
+        return answer
+
+
+# only "we open again tomorrow": never "we're not open tomorrow" or "the NCT centre is open tomorrow"
+_TMW_OPEN_RE = re.compile(r"(?P<a>\bwe(?:['’]re|['’]ll| are| will)?(?: be)?(?: back)? (?:re)?open(?: up| again| back up)?\s+)tomorrow(?:\s+morning)?\b"
+                          r"(?!\s*\?)", re.I)
+
+
+def no_closed_tomorrow(user: str, answer: str) -> str:
+    """"We open again tomorrow at 9am" (27 December 2026, h …324) when tomorrow is a closed day -> the real day."""
+    try:
+        today = now_local().date()
+        if (not answer or not bank_holiday_name(today + timedelta(days=1)) or not _TMW_OPEN_RE.search(answer)
+                or staff_wrote_lately(user)):
+            return answer
+        return _TMW_OPEN_RE.sub(lambda m: m.group("a") + "on " + _day_words(next_open_day(today)), answer)
+    except Exception:
+        log.exception("no_closed_tomorrow failed")
+        return answer
+
+
+def warn_closed_day_bookings() -> None:
+    """[29 Dec 2026] The day-before warning (send_due_reminders) comes when everybody is already on holiday. This one
+    goes to the team as soon as a booked day is closed: once per booking, 9am-8pm, up to 60 days ahead."""
+    now = now_local()
+    if not 9 <= now.hour < 20:
+        return
+    today = now.date()
+    with closing(db()) as conn:
+        rows = conn.execute("SELECT id, name, phone, car, reg, date FROM bookings WHERE date >= ? AND date <= ?"
+                            " ORDER BY date", (today.isoformat(), (today + timedelta(days=60)).isoformat())).fetchall()
+    shut = []
+    for r in rows:
+        try:
+            day = date.fromisoformat((r[5] or "")[:10])
+        except ValueError:
+            continue
+        if bank_holiday_name(day):
+            shut.append((f"{r[0]}:{r[5]}", day, r))
+    told = {x for x in (get_setting("closed_day_told", "") or "").split(",") if x}
+    fresh = [x for x in shut if x[0] not in told]
+    if not fresh:
+        return
+    lines = [f"• {_day_words(day)}: {r[1] or 'no name'} - {r[3] or 'no car'} - {r[4] or 'no reg'}"
+             + (f" (+{str(r[2]).lstrip('+')})" if r[2] else " (no phone)") for _k, day, r in fresh]
+    if send_telegram("\U0001F6A8 BOOKED ON A DAY WE'RE CLOSED — please message them to agree a new day "
+                     "(ignore this if you are in that day)\n" + "\n".join(lines)):
+        set_setting("closed_day_told", ",".join(x[0] for x in shut))
+
+
 def reopen_note(today) -> str:
     """[owner 23 Dec 2026] "Are you open on 28 December?" -> "we open again on Monday 11 January": that is the first
     day with room for a NEW booking, not the day we are back (Monday 4 January). The day is worked out here."""
@@ -14824,6 +15021,8 @@ def _finish_reply(user: str, answer: str) -> str:
         answer, booking = yes_books(user, answer, booking, raw_answer)   # [22 Dec 2026] a clear yes books
         answer = no_past_offer(user, answer)                             # ...and a day gone is never offered
         answer = right_reopen_day(_newest_customer_text(user), answer)   # ...and the day we are back is the real one
+        if not booking:
+            answer = closed_day_confirm_net(user, no_closed_tomorrow(user, answer))   # ...and never a visit on a closed day
     # [22 Nov 2026] The marker came WITH the read-back question (Avensis 09KE3355, 17 Nov: "Just to confirm: ...
     # drop-off Friday 27 November ... Shall I book you in?" + <<<BOOKING>>> -> row 753 at 15:23, the customer never
     # said yes to it and went elsewhere). A reply still asking to book is not a booking: the question goes out, the
@@ -15413,7 +15612,7 @@ def ask_claude(user: str, text: str, transcript_note: str = "") -> str:
     if OWNER_WHATSAPP and user == OWNER_WHATSAPP:
         dynamic += OWNER_HINT
     else:
-        dynamic += contact_hint(user) + customer_context(user) + team_status_note(user) + no_words_lang_hint(user) + old_chat_note(user)
+        dynamic += contact_hint(user) + customer_context(user) + closed_day_rows_note(user) + team_status_note(user) + no_words_lang_hint(user) + old_chat_note(user)
         if len(messages) <= 1 and len(_WORD_RE_WELCOME.findall(text or "")) <= 4:
             # first message, and only a greeting or a few words (22 Nov 2026: Gemini answered "my xenon bulb
             # is flickering on a 2012 passat" with the welcome line and nothing else)
@@ -15428,7 +15627,7 @@ def ask_claude_image(user: str, images: list, caption: str) -> str:
             f"[Customer sent {len(images)} photos]"
     save_message(user, "user", (label + " " + note).strip())
     history = get_history(user)
-    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + team_status_note(user)
+    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + closed_day_rows_note(user) + team_status_note(user)
                + no_words_lang_hint(user) + old_chat_note(user))
     if len(history) <= 1:
         dynamic += WELCOME_HINT
@@ -15457,7 +15656,7 @@ def ask_claude_pdf(user: str, pdf_b64: str, caption: str, filename: str = "") ->
     save_message(user, "user",
                  ("[Customer sent a document] " + (filename or "") + " " + note).strip())
     history = get_history(user)
-    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + team_status_note(user)
+    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + closed_day_rows_note(user) + team_status_note(user)
                + no_words_lang_hint(user) + old_chat_note(user))
     if len(history) <= 1:
         dynamic += WELCOME_HINT
@@ -19065,6 +19264,8 @@ def send_due_followups() -> None:
     now = now_local()
     if not (9 <= now.hour < 20):
         return  # daytime only
+    if bank_holiday_name(now.date()):
+        return  # [29 Dec 2026] no "just checking in" while we are closed (h …995, Christmas morning)
     nowts = time.time()
     with closing(db()) as conn:
         users = [r[0] for r in conn.execute(
@@ -24523,6 +24724,10 @@ def reminder_loop() -> None:
         except Exception:
             log.exception("Review loop error")
         try:
+            warn_closed_day_bookings()
+        except Exception:
+            log.exception("Closed-day booking warning error")
+        try:
             send_daily_briefing()
         except Exception:
             log.exception("Daily briefing error")
@@ -27883,7 +28088,7 @@ VIDEO_MAX_BYTES = int(os.environ.get("VIDEO_MAX_MB", "12")) * 1024 * 1024
 def ask_gemini_video(user: str, b64: str, mime: str, caption: str) -> str:
     note = (caption or "").strip()
     history = get_history(user)
-    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + team_status_note(user)
+    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + closed_day_rows_note(user) + team_status_note(user)
                + no_words_lang_hint(user) + old_chat_note(user))
     if not history:
         dynamic += WELCOME_HINT
