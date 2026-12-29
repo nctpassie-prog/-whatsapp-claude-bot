@@ -28579,6 +28579,12 @@ async def retell_function(request: Request):
             d = date.fromisoformat(iso)
         except Exception:
             return {"booked": False, "reason": "date format error — use YYYY-MM-DD"}
+        # [29 Dec 2026] before the "fully booked" answer: a caller asking for 29 December was to hear "fully booked, never
+        # say we're closed" while we were closed.
+        if bank_holiday_shut(d):
+            return {"booked": False, "reason": f"we are closed that day ({bank_holiday_name(d)}) and open again on "
+                    f"{_day_words(next_open_day(d))} at 9am: say so. Then offer the first day in open_days from "
+                    "check_availability that has room for the job"}
         if before_open_date(iso):
             # A working day before BOOKINGS_FROM is open as normal, only fully booked -
             # never "closed" (12 Oct 2026). A Sunday or a bank holiday keeps its words.
@@ -28591,9 +28597,6 @@ async def retell_function(request: Request):
                         f"we're fully booked until {_until} and offer the earliest day from "
                         "check_availability that has room for the job"}
             return {"booked": False, "reason": "we are not taking bookings for that date yet — pick from check_availability"}
-        if bank_holiday_shut(d):
-            return {"booked": False, "reason": "we are closed that day - it is a bank holiday "
-                    f"({bank_holiday_name(d)}). Offer the next open day from check_availability"}
         if day_capacity(d) == 0:
             return {"booked": False, "reason": "we are closed that day — pick from check_availability"}
         need = fields["need"]
