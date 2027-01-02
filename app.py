@@ -8783,6 +8783,7 @@ def _maybe_courtesy_close(user: str) -> str | None:
             log.exception("Assist outage alert failed for %s", user)
         return None
     reply = fix_weekday_mentions(strip_phone_readback(strip_marker_leftovers(raw)))
+    reply = re.sub(r"[ \t]*[(\[]20\d\d-\d\d-\d\d[)\]]", "", reply or "")     # the day list's own brackets
     # Anything that smells like the model deliberating instead of answering must
     # NEVER reach the customer: a SKIP verdict anywhere in the text (it once put
     # '**SKIP**' at the END of its reasoning and the reasoning got sent), a reply
@@ -14849,13 +14850,13 @@ RED_LIGHT_NET = os.getenv("RED_LIGHT_NET", "1") != "0"
 _SDS_ASKED_RE = re.compile(r"\b(?:when|what day|which day|what date|bring|drop|come|call in|book|cand|când|когда)\b", re.I)
 _SDS_BARE_RE = re.compile(r"^\W*(?:(?:on|the|yes|ok|okay|hi|hello|maybe)\W+)*[\w ,]{2,28}\W*$", re.I)
 _SDS_BACK_RE = re.compile(r"\b(?:can(?:no|['’])?t|not|full|closed|cancel\w*|sorry|instead|unfortunately)\b", re.I)
-_SDS_OTHER_RE = re.compile(r"\b(?:another|other|different|later|earlier|sooner|instead|change|move|cancel\w*|away|busy|next week"
+_SDS_OTHER_RE = re.compile(r"\b(?:another|other|different|later|earlier|sooner|instead|change|move|cancel\w*|away|busy|next week|earliest|no good|i(?:['’]?ll| will) be (?:in|on) [^.?!]{0,20}\bthen"
                            r"|can(?:no|['’])?t|cannot|won['’]?t|(?:doesn|don)['’]?t (?:suit|work)|not (?:suit\w*|good|possible|free|available|able))\b"
                            r"|перенес|друг(?:ой|ую|ое)|раньше|позже|не (?:могу|смогу|подход|получ)|\balt[ăa]\b|\bnu pot\b|\bkit[ąa]\b|negal", re.I)
 _SDS_WDS = (r"\bmon(?:day)?\b|понедельник|\bluni\b|pirmadien", r"\btue(?:s|sday)?\b|вторник|\bmar[țt]i\b|antradien",
             r"\bwed(?:nesday)?\b|сред[ауы]\b|\bmiercuri\b|tre[čc]iadien", r"\bthu(?:rs|rsday)?\b|четверг|\bjoi\b|ketvirtadien",
             r"\bfri(?:day)?\b|пятниц|\bvineri\b|penktadien", r"\bsat(?:urday)?\b|суббот|\bs[âa]mb[ăa]t|[šs]e[šs]tadien",
-            r"\bsun(?:day)?\b|воскресень|\bduminic|sekmadien")
+            r"\bsunday\b|воскресень|\bduminic|sekmadien")
 _SDS_VISIT_RE = re.compile(r"\b(?:come|bring|drop|suits?|ok|okay|good|free|possible|instead|book)\b|приех|прив[её]з|можно|\bvin\b|\bpot\b|atva[žz]", re.I)
 _SDS_READY_RE = re.compile(r"\b(?:ready|collect\w*|pick(?:ing)?\b[^.?!]{0,12}\bup|finish\w*|done|gata|paruo[šs]\w*)\b|готов|забрать", re.I)
 
@@ -14867,7 +14868,11 @@ def _sds_wants_other(text: str, d, wrote) -> bool:
     named = {x for x in _ro_days(_cdr_long_dates(text))}
     if any((x.month, x.day) != (d.month, d.day) for x in named):
         return True
-    if any(int(n) != d.day for n in re.findall(r"\b(\d{1,2})(?:st|nd|rd|th)\b", text, re.I)):
+    nums = re.findall(r"\b(\d{1,2})(?:st|nd|rd|th)\b|\b(?:do|on|for|try) (?:the )?(\d{1,2})\b(?! ?(?:am|pm|o|:|/|€|euro|min|hour|day))", text, re.I)
+    if any(int(a or n) != d.day for a, n in nums):
+        return True
+    if any(1 <= int(m) <= 12 and (int(a), int(m)) != (d.day, d.month)
+           for a, m in re.findall(r"(?<![\d/€])(\d{1,2})/(\d{1,2})(?![\d/])", text)):
         return True
     if any(re.search(w, text, re.I) for k, w in enumerate(_SDS_WDS) if k != d.weekday()):
         return True
@@ -15035,11 +15040,15 @@ def closed_arrival_net(user: str, answer: str) -> str:
         lang = _chat_lang(user)
         line = localize_dates(_CA_MSG.get(lang, _CA_MSG["en"]).format(
             when=("on " if lang == "en" else "") + _day_words(d), back=_day_words(next_open_day(d))), lang)
-        # our own "we're closed now - we open again on Monday" says the same again: out
-        rest = re.sub(r"(?:we['’]re closed|мы (?:сейчас )?закрыты|suntem [îi]nchi[șs]i)[^.!?\n]*[.!?]\s*", "", answer, count=1, flags=re.I)
-        rest = re.sub(r"[^.!?\n]*\b(?:see you|no problem|perfect|looking forward|bring|drop|come|booked)\b[^.!?\n]*[.!?]*[ ]*(?:👍|🙏|😊)?", "", rest,
-                      flags=re.I) if lang == "en" else "".join("\n" + m for m in re.findall(r"<<<[\s\S]*?>>>", rest))
-        return (line + " " + rest.strip()).strip()
+        # our own "we're closed now - we open again on Monday" says the same again, and nothing may still welcome them
+        # that day. The hidden notes (HANDOVER, CANCEL) are kept whole: only the words the customer sees are cut.
+        keep = "".join("\n" + m for m in re.findall(r"<<<[\s\S]*?>>>", answer))
+        rest = ""
+        if lang == "en":
+            rest = re.sub(r"we['’]re closed[^.!?\n]*[.!?]\s*", "", said, count=1, flags=re.I)
+            rest = re.sub(r"[^.!?\n]*\b(?:see you|no problem|perfect|looking forward|bring|drop|come|booked)\b[^.!?\n]*[.!?]*[ ]*(?:👍|🙏|😊)?",
+                          "", rest, flags=re.I).strip()
+        return (line + " " + rest).strip() + keep
     except Exception:
         log.exception("closed_arrival_net failed for %s", user)
         return answer
@@ -15053,7 +15062,7 @@ _RL_LIGHT_RE = re.compile(
 _RL_DASH_RE = re.compile(r"\bred brake (?:warning )?light (?:is |came |has come |comes )?(?:on|up)\b", re.I)
 _RL_NOT_RE = re.compile(            # taken out before the look: a traffic light, a lamp of the car, a colour that is not red
     r"\b(?:at|through|stopped at|ran|run|jumped|crossed) (?:a |the )?red (?:traffic )?lights?\b|\bred (?:traffic )?light camera\w*|\bred traffic lights?\b"
-    r"|\b(?:tail|rear|brake|back|fog|head|side|indicator)[ -]?(?:lights?|lamps?)\b|\bred (?:lens|cover|glass|plastic|car|one)\b"
+    r"|\b(?:tail|rear|brake|back|fog|head|side|indicator)[ -]?(?:lights?|lamps?)\b|\bred (?:lens|cover|glass|plastic|car|one)\b|\bred (?:lamp|light) (?:on|at) the (?:back|rear|tail)\b"
     r"|\b(?:not|no|isn['’]?t)\b(?: an?| the| any)? red\b[^.!?\n,]{0,20}|\bno warning\b"
     r"|[^.!?\n]*\b(?:bulbs?|lens|head ?lights?|head ?lamps?|ballast|led)\b[^.!?\n]{0,40}\boverheat\w*"
     r"|\boverheat\w*[^.!?\n]{0,40}\b(?:bulbs?|lens|head ?lights?|head ?lamps?|ballast|led)\b", re.I)
