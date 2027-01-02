@@ -4627,6 +4627,17 @@ def fix_booking_marker_year(booking: dict) -> None:
         fixed = booking_year_fix(d, today)
     except Exception:
         return
+    # [2 Jan 2027] "Monday 11 January" came back as 2021-01-11 (the same weekday that year): twice told "fully booked
+    # until Monday 11 January" to a yes for that very day. A slip of several years is mended only when our own last
+    # message names that day and month, and only to its next date.
+    if fixed < today - timedelta(days=1):
+        try:
+            ours = _yb_turn(booking.get("phone") or "")[0] or ""
+            near = [x for x in _ro_days(ours) if (x.month, x.day) == (d.month, d.day) and (x - today).days <= 120]
+            if near:
+                fixed = near[0]
+        except Exception:
+            log.exception("marker year check failed")
     if fixed != d and fixed >= today - timedelta(days=1):
         log.warning("Booking marker year fixed for %s: %s -> %s",
                     booking.get("phone") or "", raw, fixed.isoformat())
@@ -6231,7 +6242,7 @@ def availability_block() -> str:
         if hol:
             # Shown, not skipped: a missing Monday reads as "full", and the model needs
             # the word to say why (bank holidays are shut - owner, 28 Sep 2026).
-            lines.append(f"{d.strftime('%a %d %b')}: CLOSED — bank holiday ({hol}), nobody "
+            lines.append(f"{d.strftime('%a %d %b')} ({d.isoformat()}): CLOSED — bank holiday ({hol}), nobody "
                          "in: never offer or book it")
             continue
         if cap == 0:
@@ -6249,32 +6260,35 @@ def availability_block() -> str:
         if hard_jobs_paused(d):
             hard_left = 0   # [owner 13 Dec 2026] Christmas: no hard jobs before HARD_JOBS_FROM
         if left == 0:
-            lines.append(f"{d.strftime('%a %d %b')}: FULL")
+            lines.append(f"{d.strftime('%a %d %b')} ({d.isoformat()}): FULL")
         elif d.weekday() == 5:
-            lines.append(f"{d.strftime('%a %d %b')}: {left} slot(s) — GENERAL "
+            lines.append(f"{d.strftime('%a %d %b')} ({d.isoformat()}): {left} slot(s) — GENERAL "
                          "SERVICES ONLY (Saturday)")
         elif d.weekday() == 4 and FRIDAY_SERVICE_NCT_ONLY:
-            lines.append(f"{d.strftime('%a %d %b')}: {left} slot(s) — GENERAL SERVICES & NCT REPAIRS ONLY "
+            lines.append(f"{d.strftime('%a %d %b')} ({d.isoformat()}): {left} slot(s) — GENERAL SERVICES & NCT REPAIRS ONLY "
                          "(Friday: no diagnostics, no hard jobs, no other repairs - offer those the nearest "
                          "other weekday)")
         elif services_only_window(d):
-            lines.append(f"{d.strftime('%a %d %b')}: {left} slot(s) — GENERAL SERVICES ONLY "
+            lines.append(f"{d.strftime('%a %d %b')} ({d.isoformat()}): {left} slot(s) — GENERAL SERVICES ONLY "
                          f"(any other job: from {first_bookable_day(all_jobs_open_from()):%a %d %b})")
         elif other_left == 0:
-            lines.append(f"{d.strftime('%a %d %b')}: {left} slot(s) left — GENERAL "
+            lines.append(f"{d.strftime('%a %d %b')} ({d.isoformat()}): {left} slot(s) left — GENERAL "
                          "SERVICES ONLY (no place left for any other job)")
         elif hard_left == 0:
-            lines.append(f"{d.strftime('%a %d %b')}: {left} slot(s) left — "
+            lines.append(f"{d.strftime('%a %d %b')} ({d.isoformat()}): {left} slot(s) left — "
                          "SERVICES & EASY JOBS ONLY (hard-job quota used up; "
                          f"{other_left} of those for jobs that are not a service)")
         else:
-            lines.append(f"{d.strftime('%a %d %b')}: {left} slot(s) left "
+            lines.append(f"{d.strftime('%a %d %b')} ({d.isoformat()}): {left} slot(s) left "
                          f"({other_left} of those for jobs that are not a service, "
                          f"{hard_left} for hard jobs)")
     today_line = (f"TODAY IS {today.strftime('%A %d %B %Y')}. Monday of THIS week is "
                   f"{(today - timedelta(days=today.weekday())).strftime('%d %B')}. "
                   "When you say a day name with a date, it MUST match this calendar and "
                   "the availability list — never compute weekdays yourself. "
+                  "Each day in the list has its full date in brackets: COPY that date into the hidden "
+                  "BOOKING line, never work out the year yourself, and never show the brackets to the "
+                  f"customer. Any other date you write there is this year or next ({today.year} or {today.year + 1}). "
                   + clock_line() + reopen_note(today))
     opening_note = ""
     if opens and opens > today:
@@ -14825,6 +14839,286 @@ def closed_day_confirm_net(user: str, answer: str) -> str:
         return answer
 
 
+# --- [owner 2 Jan 2027, "yes, all"] the four mistakes of the 29 Dec - 2 Jan check ------------------------------------
+# (a) a colleague's day stands (Renault Trafic: staff wrote "The 6th", the bot booked the 11th)
+# (b) "I am coming tomorrow 3 Jan" on a closed day got no plain "don't come" (…373)
+# (c) a red warning light and "can I drive to you?" got "you can drive" (191LH214)
+STAFF_DAY_STANDS = os.getenv("STAFF_DAY_STANDS", "1") != "0"
+CLOSED_ARRIVAL = os.getenv("CLOSED_ARRIVAL", "1") != "0"
+RED_LIGHT_NET = os.getenv("RED_LIGHT_NET", "1") != "0"
+_SDS_ASKED_RE = re.compile(r"\b(?:when|what day|which day|what date|bring|drop|come|call in|book|cand|când|когда)\b", re.I)
+_SDS_BARE_RE = re.compile(r"^\W*(?:(?:on|the|yes|ok|okay|hi|hello|maybe)\W+)*[\w ,]{2,28}\W*$", re.I)
+_SDS_BACK_RE = re.compile(r"\b(?:can(?:no|['’])?t|not|full|closed|cancel\w*|sorry|instead|unfortunately)\b", re.I)
+_SDS_OTHER_RE = re.compile(r"\b(?:another|other|different|later|earlier|sooner|instead|change|move|cancel\w*|away|busy|next week"
+                           r"|can(?:no|['’])?t|cannot|won['’]?t|(?:doesn|don)['’]?t (?:suit|work)|not (?:suit\w*|good|possible|free|available|able))\b"
+                           r"|перенес|друг(?:ой|ую|ое)|раньше|позже|не (?:могу|смогу|подход|получ)|\balt[ăa]\b|\bnu pot\b|\bkit[ąa]\b|negal", re.I)
+_SDS_WDS = (r"\bmon(?:day)?\b|понедельник|\bluni\b|pirmadien", r"\btue(?:s|sday)?\b|вторник|\bmar[țt]i\b|antradien",
+            r"\bwed(?:nesday)?\b|сред[ауы]\b|\bmiercuri\b|tre[čc]iadien", r"\bthu(?:rs|rsday)?\b|четверг|\bjoi\b|ketvirtadien",
+            r"\bfri(?:day)?\b|пятниц|\bvineri\b|penktadien", r"\bsat(?:urday)?\b|суббот|\bs[âa]mb[ăa]t|[šs]e[šs]tadien",
+            r"\bsun(?:day)?\b|воскресень|\bduminic|sekmadien")
+_SDS_VISIT_RE = re.compile(r"\b(?:come|bring|drop|suits?|ok|okay|good|free|possible|instead|book)\b|приех|прив[её]з|можно|\bvin\b|\bpot\b|atva[žz]", re.I)
+_SDS_READY_RE = re.compile(r"\b(?:ready|collect\w*|pick(?:ing)?\b[^.?!]{0,12}\bup|finish\w*|done|gata|paruo[šs]\w*)\b|готов|забрать", re.I)
+
+
+def _sds_wants_other(text: str, d, wrote) -> bool:
+    """Their words, written on `wrote`, ask for a day other than `d` or turn `d` down. Naming `d` itself is no such thing."""
+    if _SDS_OTHER_RE.search(text):
+        return True
+    named = {x for x in _ro_days(_cdr_long_dates(text))}
+    if any((x.month, x.day) != (d.month, d.day) for x in named):
+        return True
+    if any(int(n) != d.day for n in re.findall(r"\b(\d{1,2})(?:st|nd|rd|th)\b", text, re.I)):
+        return True
+    if any(re.search(w, text, re.I) for k, w in enumerate(_SDS_WDS) if k != d.weekday()):
+        return True
+    if _SDS_VISIT_RE.search(text):
+        if (_CA_TMW_RE.search(text) and wrote + timedelta(days=1) != d) or (_CA_TODAY_RE.search(text) and wrote != d):
+            return True
+    return False
+
+def staff_day_standing(user: str):
+    """The day (a date, from today on) a colleague gave this customer in the last 7 days and nobody changed since, or
+    None: their offer, or a bare "The 6th" answering "when could I bring it over?". None once they hold a booking."""
+    if not STAFF_DAY_STANDS:
+        return None
+    try:
+        today = now_local().date()
+        with closing(db()) as conn:
+            rows = conn.execute("SELECT role, COALESCE(content, ''), COALESCE(ts, 0) FROM messages WHERE wa_user = ? AND ts >= ?"
+                                " ORDER BY id DESC LIMIT 60", (user, time.time() - 7 * 86400)).fetchall()
+        newer = []
+        for i, (role, text, ts) in enumerate(rows):             # newest first
+            wrote = datetime.fromtimestamp(ts, ZoneInfo("Europe/Dublin")).date()
+            if role == "user":
+                newer.append((text, wrote))
+                continue
+            if role != "staff" or not is_real_staff_text(text):
+                continue
+            before = next((x for r, x, _ts in rows[i + 1:] if r == "user"), "")
+            days = list(_hold_offer_days(text, wrote))
+            if not days and _SDS_BARE_RE.match(text) and not _SDS_BACK_RE.search(text) and "?" not in text:
+                if _SDS_ASKED_RE.search(before) and not _SDS_READY_RE.search(before):
+                    days = staff_named_days(text, wrote)
+            if days and _SDS_BARE_RE.match(text) and _SDS_READY_RE.search(before):
+                return None                                      # "when will it be ready?" - "Friday"
+            if not days:
+                if _SDS_BACK_RE.search(text):
+                    return None                                  # their newest word takes a day back
+                continue
+            day = date.fromisoformat(days[0]) if len(days) == 1 else None
+            if (not day or day < today or any(_sds_wants_other(x, day, w) for x, w in newer)
+                    or _sds_has_booking(user)):
+                return None
+            return day
+        return None
+    except Exception:
+        log.exception("staff_day_standing failed for %s", user)
+        return None
+
+
+def _sds_has_booking(user: str) -> bool:
+    tail = "".join(ch for ch in (user or "") if ch.isdigit())[-9:]
+    with closing(db()) as conn:
+        rows = conn.execute("SELECT phone FROM bookings WHERE date >= ?", (now_local().date().isoformat(),)).fetchall()
+    return bool(tail) and any("".join(ch for ch in (r[0] or "") if ch.isdigit()).endswith(tail) for r in rows)
+
+
+def _sds_bookable(d, need: str = "") -> bool:
+    """The diary itself would take this day (open for bookings, open that day, room left)."""
+    return not (before_open_date(d.isoformat()) or not hours_on(d) or day_is_full(d.isoformat(), need))
+
+
+def staff_day_note(user: str) -> str:
+    """What the model is told about it."""
+    d = staff_day_standing(user)
+    if not d:
+        return ""
+    if _sds_bookable(d):
+        return (f"\n\nA COLLEAGUE ALREADY GAVE THIS CUSTOMER A DAY: {_day_words(d)}. Keep to that day: never offer another one "
+                "unless they ask for it. Read it back and book it as usual.")
+    return (f"\n\nA COLLEAGUE ALREADY GAVE THIS CUSTOMER A DAY: {_day_words(d)}. That day STANDS, whatever the availability "
+            "list says. Never offer, read back or book another day, and never say we are fully booked until later. If "
+            f"they ask what time: between 9 and 11am on {_day_words(d)}. Do not write a BOOKING line for it: the team puts "
+            "it in the diary. Only if they ask for a different day themselves do you help with another one.")
+
+
+_SDS_MSG = {
+    "en": "The team already gave you {day}, so that day stands. Please bring it in between 9 and 11am.",
+    "ru": "Команда уже назначила вам {day}, этот день остаётся в силе. Пожалуйста, приезжайте с 9 до 11 утра.",
+    "ro": "Echipa v-a dat deja ziua de {day}, deci rămâne așa. Vă rugăm să veniți între 9 și 11 dimineața.",
+    "lt": "Komanda jau paskyrė jums {day}, ši diena galioja. Prašome atvykti nuo 9 iki 11 val.",
+}
+_SDS_OFFER_RE = re.compile(r"\bearliest\b|\bfully booked\b|\bjust to confirm\b|\bshall i book\b|\bbook you in\b|\bbooked in\b|\bdrop-?off\b"
+                           r"|\bbring (?:it|the car|your car)\b|ближайш|записать|programa|užregistruo", re.I)
+
+
+def staff_day_net(user: str, answer: str, booking=None) -> tuple:
+    """(answer, booking): a reply that offers, reads back or books ANOTHER day than the colleague's says the colleague's
+    day instead, and the team hears once that it is not in the diary."""
+    try:
+        d = staff_day_standing(user)
+        if not d or not answer:
+            return answer, booking
+        said = re.sub(r"<<<[\s\S]*?>>>", "", answer)
+        named = _ro_days(said)
+        if booking and (booking.get("date") or "")[5:10] == d.isoformat()[5:]:
+            booking["date"] = d.isoformat()                      # the model's year slip (2021-01-12)
+        need = (booking or {}).get("need", "")
+        if booking and (booking.get("date") or "")[:10] == d.isoformat() and _sds_bookable(d, need):
+            return answer, booking                               # the very day, and it has room: booked as usual
+        other = bool(booking) or (named and d not in named and _SDS_OFFER_RE.search(said))
+        if not other and _sds_bookable(d):
+            return answer, booking
+        key = f"staff_day_stands:{user}:{d.isoformat()}"
+        if not get_setting(key):
+            alert_owner(user, "📌 Colleague agreed a day - not in the diary",
+                        f"A colleague gave them {_day_words(d)} in this chat. It is not in the diary yet and the bot does "
+                        "not book it itself. Please add it.", kind="staff_day_kept")
+            set_setting(key, str(int(time.time())))
+        if not other:
+            return answer, booking
+        log.info("Reply to %s named another day than the colleague's %s - put right: %r", user, d, said[:160])
+        lang = _chat_lang(user)
+        keep = "".join("\n" + m for m in re.findall(r"<<<(?!BOOKING|CANCEL)[\s\S]*?>>>", answer))
+        return localize_dates(_SDS_MSG.get(lang, _SDS_MSG["en"]).format(day=f"{d:%A} {d.day} {d:%B}"), lang) + keep, None
+    except Exception:
+        log.exception("staff_day_net failed for %s", user)
+        return answer, booking
+
+
+_CA_COMING_RE = re.compile(r"\b(?:i(?:['’]?m| am|['’]?ll| will)|we(?:['’]?re| are|['’]?ll| will)) (?:be )?(?:just )?(?:coming|come|there|over|calling|call in|drop\w*|bring\w*)\b"
+                           r"|\bsee (?:you|u|ya)\b|\bon my way\b|\bприеду\b|\bприедем\b|\b(?:vin|venim)\s+(?:m[âa]ine|azi|ast[ăa]zi|luni|mar[țt]i|miercuri|joi|vineri|s[âa]mb|duminic)|\batva[žz]iuosiu\b", re.I)
+_CA_TODAY_RE = re.compile(r"\b(?:today|сегодня|azi|ast[ăa]zi|šiandien)\b", re.I)
+_CA_TMW_RE = re.compile(r"\b(?:tomorrow|tmrw|tomorow|tommorow|завтра|m[âa]ine|rytoj)\b", re.I)
+_CA_MSG = {
+    "en": "Please don't come {when}: we're closed that day. We open again on {back} at 9am.",
+    "ru": "Пожалуйста, не приезжайте {when}: в этот день мы закрыты. Снова открываемся {back} в 9 утра.",
+    "ro": "Vă rugăm să nu veniți {when}: suntem închiși în acea zi. Deschidem din nou {back} la ora 9.",
+    "lt": "Prašome neatvykti {when}: tą dieną nedirbame. Vėl dirbsime {back} nuo 9 val.",
+}
+
+
+def closed_arrival_day(text: str):
+    """The closed day this customer says they are coming on, or None."""
+    t = _plain_apostrophes(text or "")
+    if "?" in t:
+        return None
+    today = now_local().date()
+    for s in re.split(r"[.!\n]+", _cdr_long_dates(t)):
+        if not _CA_COMING_RE.search(s) or re.search(r"\bnext week\b", s, re.I):
+            continue
+        days = {d for d in _ro_days(s)}
+        if _CA_TMW_RE.search(s):
+            days.add(today + timedelta(days=1))
+        if _CA_TODAY_RE.search(s):
+            days.add(today)
+        have = {d.weekday() for d in days}
+        days |= {today + timedelta(days=k) for k in range(7)
+                 if (today + timedelta(days=k)).weekday() not in have
+                 and re.search(_SDS_WDS[(today + timedelta(days=k)).weekday()], s, re.I)}
+        if len(days) == 1:                                       # two days named: one of them is not the visit
+            d = next(iter(days))
+            return d if (d - today).days <= 30 and not hours_on(d) else None
+    return None
+
+
+def closed_arrival_net(user: str, answer: str) -> str:
+    """Their "I am coming tomorrow" on a day we are closed: our reply starts with a plain "please don't come"."""
+    try:
+        d = closed_arrival_day(_newest_customer_text(user)) if CLOSED_ARRIVAL and answer else None
+        if not d or "<<<BOOKING" in answer or staff_wrote_lately(user):
+            return answer
+        said = re.sub(r"<<<[\s\S]*?>>>", "", answer)
+        if re.search(rf"\b(?:closed|don['’]?t come|not open)\b[^.!?\n]{{0,40}}\b(?:{d:%A}|tomorrow|{d.day} {d:%B})\b", said, re.I) or re.search(
+                rf"\b(?:{d:%A}|tomorrow)\b[^.!?\n]{{0,40}}\bclosed\b", said, re.I):
+            return answer
+        lang = _chat_lang(user)
+        line = localize_dates(_CA_MSG.get(lang, _CA_MSG["en"]).format(
+            when=("on " if lang == "en" else "") + _day_words(d), back=_day_words(next_open_day(d))), lang)
+        # our own "we're closed now - we open again on Monday" says the same again: out
+        rest = re.sub(r"(?:we['’]re closed|мы (?:сейчас )?закрыты|suntem [îi]nchi[șs]i)[^.!?\n]*[.!?]\s*", "", answer, count=1, flags=re.I)
+        rest = re.sub(r"[^.!?\n]*\b(?:see you|no problem|perfect|looking forward|bring|drop|come|booked)\b[^.!?\n]*[.!?]*[ ]*(?:👍|🙏|😊)?", "", rest,
+                      flags=re.I) if lang == "en" else "".join("\n" + m for m in re.findall(r"<<<[\s\S]*?>>>", rest))
+        return (line + " " + rest.strip()).strip()
+    except Exception:
+        log.exception("closed_arrival_net failed for %s", user)
+        return answer
+
+
+_RL_LIGHT_RE = re.compile(
+    r"\bred\b[^.!?\n]{0,25}\b(?:light|warning|lamp|symbol)|\b(?:light|warning|lamp|symbol)\b[^.!?\n]{0,25}\bred\b"
+    r"|\boil pressure\b|\boverheat\w*|\btemperature\b[^.!?\n]{0,25}\b(?:red|high|max)\b|\b(?:no brakes?|brakes? (?:fail\w*|gone|not working|don['’]?t work))\b"
+    r"|красн\w*[^.!?\n]{0,20}(?:свет|ламп|знач|инд)|(?:свет|ламп|знач|инд)\w*[^.!?\n]{0,20}красн|перегре\w*|давлени\w* масла"
+    r"|(?:bec|martor|lumin)\w*[^.!?\n]{0,20}ro[șs](?:u|i|ie)\b|raudon\w*[^.!?\n]{0,20}lemput", re.I)
+_RL_DASH_RE = re.compile(r"\bred brake (?:warning )?light (?:is |came |has come |comes )?(?:on|up)\b", re.I)
+_RL_NOT_RE = re.compile(            # taken out before the look: a traffic light, a lamp of the car, a colour that is not red
+    r"\b(?:at|through|stopped at|ran|run|jumped|crossed) (?:a |the )?red (?:traffic )?lights?\b|\bred (?:traffic )?light camera\w*|\bred traffic lights?\b"
+    r"|\b(?:tail|rear|brake|back|fog|head|side|indicator)[ -]?(?:lights?|lamps?)\b|\bred (?:lens|cover|glass|plastic|car|one)\b"
+    r"|\b(?:not|no|isn['’]?t)\b(?: an?| the| any)? red\b[^.!?\n,]{0,20}|\bno warning\b"
+    r"|[^.!?\n]*\b(?:bulbs?|lens|head ?lights?|head ?lamps?|ballast|led)\b[^.!?\n]{0,40}\boverheat\w*"
+    r"|\boverheat\w*[^.!?\n]{0,40}\b(?:bulbs?|lens|head ?lights?|head ?lamps?|ballast|led)\b", re.I)
+
+
+def _red_light_words(text: str) -> bool:
+    return bool(_RL_DASH_RE.search(text or "") or _RL_LIGHT_RE.search(_RL_NOT_RE.sub(" ; ", text or "")))
+
+
+_RL_OK_RE = re.compile(
+    r"\b(?:(?:you|it|u)(?:['’]?s| is| are)? ?(?:can|could|should be able to|(?:is |are )?(?:ok|okay|fine|safe|alright) to) (?:still |just |probably |safely |carefully )*(?:drive|be driven)"
+    r"|(?:ok|okay|fine|safe|alright|no problem) to (?:still )?drive|drive (?:it )?(?:carefully|slowly|gently|in to us|over to us|down to us))\b"
+    r"|ехать можно|можно (?:при)?ехать|можете (?:при)?ехать|(?:доедете|доехать можно)|pute[țt]i (?:conduce|merge|veni cu ma)|galite (?:va[žz]iuoti|atva[žz]iuoti)", re.I)
+_RL_NEG_RE = re.compile(r"(?:\b(?:not|never|don['’]?t|isn['’]?t|can['’]?t|cannot|whether|if|before)\b|\bне\b|\bнельзя\b|\bnu\b)[^.!?\n]{0,25}$", re.I)
+_RL_MSG = {
+    "en": "With a red warning light it's safer not to drive the car. Please stop and leave it parked for now. I've passed this to the team and they'll tell you here what to do.",
+    "ru": "Если горит красный индикатор, безопаснее не ехать на машине. Пожалуйста, пока оставьте её на стоянке. Я передал это команде, вам ответят здесь, что делать.",
+    "ro": "Cu un martor roșu aprins este mai sigur să nu conduceți mașina. Vă rugăm să o lăsați parcată deocamdată. Am transmis echipei și vă vor spune aici ce să faceți.",
+    "lt": "Degant raudonai lemputei saugiau nevažiuoti. Prašome kol kas palikti automobilį stovėti. Perdaviau komandai, jie čia parašys, ką daryti.",
+}
+
+
+def red_light_trouble(user: str) -> bool:
+    """A red warning light, oil pressure, overheating or no brakes in their last messages (a day back at most)."""
+    try:
+        with closing(db()) as conn:
+            rows = conn.execute("SELECT COALESCE(content, '') FROM messages WHERE wa_user = ? AND role = 'user' AND ts >= ?"
+                                " ORDER BY id DESC LIMIT 4", (user, time.time() - 86400)).fetchall()
+        return any(_red_light_words(r[0]) for r in rows)
+    except Exception:
+        log.exception("red_light_trouble failed for %s", user)
+        return False
+
+
+def red_light_note(text: str) -> str:
+    """Told to the model on the turn a red light is in their words."""
+    if not RED_LIGHT_NET or not _red_light_words(text):
+        return ""
+    return ("\n\nSAFETY: they describe a red warning light, overheating, low oil pressure or a brake fault. NEVER say they can "
+            "drive, that it is fine or safe to drive, or to drive carefully, even if the oil level is right. If they ask "
+            "whether they can drive it: it is safer not to, leave it parked, and the team will tell them here what to do, "
+            "with the hidden <<<HANDOVER|reason=RED WARNING LIGHT - asks if they can drive it>>> line. You may still book "
+            "a day as usual.")
+
+
+def red_light_net(user: str, answer: str) -> str:
+    """A reply that lets them drive with a red light says the safe thing instead (the rest of it goes: a booking can
+    wait for their next message)."""
+    try:
+        if not RED_LIGHT_NET or not answer or "<<<BOOKING" in answer:
+            return answer
+        said = re.sub(r"<<<[\s\S]*?>>>", "", answer)
+        hit = next((m for m in _RL_OK_RE.finditer(said) if not _RL_NEG_RE.search(said[:m.start()])), None)
+        if not hit or not red_light_trouble(user):
+            return answer
+        log.warning("Reply to %s let them drive with a red light - put right: %r", user, said[:160])
+        lang = _chat_lang(user)
+        keep = "".join("\n" + m for m in re.findall(r"<<<(?!HANDOVER)[\s\S]*?>>>", answer))
+        return (_RL_MSG.get(lang, _RL_MSG["en"]) + keep
+                + "\n<<<HANDOVER|reason=RED WARNING LIGHT - asks if they can drive it; told not to until you answer>>>")
+    except Exception:
+        log.exception("red_light_net failed for %s", user)
+        return answer
+
+
 # only "we open again tomorrow": never "we're not open tomorrow" or "the NCT centre is open tomorrow"
 _TMW_OPEN_RE = re.compile(r"(?P<a>\bwe(?:['’]re|['’]ll| are| will)?(?: be)?(?: back)? (?:re)?open(?: up| again| back up)?\s+)tomorrow(?:\s+morning)?\b"
                           r"(?!\s*\?)", re.I)
@@ -15023,6 +15317,9 @@ def _finish_reply(user: str, answer: str) -> str:
         answer = right_reopen_day(_newest_customer_text(user), answer)   # ...and the day we are back is the real one
         if not booking:
             answer = closed_day_confirm_net(user, no_closed_tomorrow(user, answer))   # ...and never a visit on a closed day
+            answer = red_light_net(user, closed_arrival_net(user, answer))   # [2 Jan 2027] ...nor driving on a red light
+        answer, booking = staff_day_net(user, answer, booking)   # [2 Jan 2027] a colleague's day stands
+        answer = re.sub(r"[ \t]*[(\[]20\d\d-\d\d-\d\d[)\]]", "", answer or "")   # the day list's own brackets, never the customer's
     # [22 Nov 2026] The marker came WITH the read-back question (Avensis 09KE3355, 17 Nov: "Just to confirm: ...
     # drop-off Friday 27 November ... Shall I book you in?" + <<<BOOKING>>> -> row 753 at 15:23, the customer never
     # said yes to it and went elsewhere). A reply still asking to book is not a booking: the question goes out, the
@@ -15612,7 +15909,7 @@ def ask_claude(user: str, text: str, transcript_note: str = "") -> str:
     if OWNER_WHATSAPP and user == OWNER_WHATSAPP:
         dynamic += OWNER_HINT
     else:
-        dynamic += contact_hint(user) + customer_context(user) + closed_day_rows_note(user) + team_status_note(user) + no_words_lang_hint(user) + old_chat_note(user)
+        dynamic += contact_hint(user) + customer_context(user) + closed_day_rows_note(user) + staff_day_note(user) + red_light_note(_newest_customer_text(user)) + team_status_note(user) + no_words_lang_hint(user) + old_chat_note(user)
         if len(messages) <= 1 and len(_WORD_RE_WELCOME.findall(text or "")) <= 4:
             # first message, and only a greeting or a few words (22 Nov 2026: Gemini answered "my xenon bulb
             # is flickering on a 2012 passat" with the welcome line and nothing else)
@@ -15627,7 +15924,7 @@ def ask_claude_image(user: str, images: list, caption: str) -> str:
             f"[Customer sent {len(images)} photos]"
     save_message(user, "user", (label + " " + note).strip())
     history = get_history(user)
-    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + closed_day_rows_note(user) + team_status_note(user)
+    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + closed_day_rows_note(user) + staff_day_note(user) + red_light_note(_newest_customer_text(user)) + team_status_note(user)
                + no_words_lang_hint(user) + old_chat_note(user))
     if len(history) <= 1:
         dynamic += WELCOME_HINT
@@ -15656,7 +15953,7 @@ def ask_claude_pdf(user: str, pdf_b64: str, caption: str, filename: str = "") ->
     save_message(user, "user",
                  ("[Customer sent a document] " + (filename or "") + " " + note).strip())
     history = get_history(user)
-    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + closed_day_rows_note(user) + team_status_note(user)
+    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + closed_day_rows_note(user) + staff_day_note(user) + red_light_note(_newest_customer_text(user)) + team_status_note(user)
                + no_words_lang_hint(user) + old_chat_note(user))
     if len(history) <= 1:
         dynamic += WELCOME_HINT
@@ -27030,7 +27327,7 @@ def admin(token: str = Query(""), action: str = Query("status"), date: str = Que
         if not q:
             return {"error": "need=<the customer's message> required"}
         fake_user = "353000000000"
-        dynamic = availability_block() + WELCOME_HINT
+        dynamic = availability_block() + WELCOME_HINT + red_light_note(q)
         try:
             raw = _call_claude_visible([{"role": "user", "content": q}],
                                        (load_system_prompt(), dynamic), fake_user)
@@ -28088,7 +28385,7 @@ VIDEO_MAX_BYTES = int(os.environ.get("VIDEO_MAX_MB", "12")) * 1024 * 1024
 def ask_gemini_video(user: str, b64: str, mime: str, caption: str) -> str:
     note = (caption or "").strip()
     history = get_history(user)
-    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + closed_day_rows_note(user) + team_status_note(user)
+    dynamic = (availability_block() + contact_hint(user) + customer_context(user) + closed_day_rows_note(user) + staff_day_note(user) + red_light_note(_newest_customer_text(user)) + team_status_note(user)
                + no_words_lang_hint(user) + old_chat_note(user))
     if not history:
         dynamic += WELCOME_HINT

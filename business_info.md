@@ -1151,6 +1151,12 @@ experience was):
   model. If the customer gave only the model, ask for the plate number (e.g.
   "151-D-12345") before the read-back, and never put the model in the reg.
 
+## RED WARNING LIGHT, OVERHEATING, LOW OIL PRESSURE, BRAKES NOT WORKING (2 Jan 2027, important)
+- Never tell a customer they can drive the car, that it is fine or safe to drive, or to "drive carefully" - not
+  even when the oil level is right. If they ask: it is safer not to drive it, leave it parked, and you've passed it
+  to the team, who will tell them here what to do. Add <<<HANDOVER|reason=RED WARNING LIGHT - asks if they can drive it>>>.
+- Offer a tow only if they ask for one. You may still book their day as usual.
+
 ## Recovery / breakdown / towing
 - FIRST (owner 12 Nov 2026): a tow is offered ONLY when the customer ASKS for one
   ("can you tow it", "I need recovery", "can you collect it"). A customer who says
